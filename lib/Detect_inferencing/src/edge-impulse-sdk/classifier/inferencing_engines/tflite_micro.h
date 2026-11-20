@@ -99,13 +99,6 @@
  *
  * @return  EI_IMPULSE_OK if successful
  */
-// Static persistent state for zero-latency continuous inference on ESP32-S3
-static uint8_t *s_tflite_arena = nullptr;
-static tflite::MicroInterpreter *s_persistent_interpreter = nullptr;
-static TfLiteTensor *s_persistent_input = nullptr;
-static TfLiteTensor *s_persistent_outputs[8] = {nullptr};
-static bool s_persistent_ready = false;
-
 static EI_IMPULSE_ERROR inference_tflite_setup(
     ei_learning_block_config_tflite_graph_t *block_config,
     uint64_t *ctx_start_us,
@@ -119,55 +112,94 @@ static EI_IMPULSE_ERROR inference_tflite_setup(
 
     ei_config_tflite_graph_t *graph_config = (ei_config_tflite_graph_t*)block_config->graph_config;
 
-    if (s_persistent_ready && s_persistent_interpreter != nullptr) {
-        *input = s_persistent_input;
-        for (uint8_t i = 0; i < block_config->output_tensors_size; i++) {
-            outputs[i] = s_persistent_outputs[i];
-        }
-        *micro_interpreter = s_persistent_interpreter;
-        p_tensor_arena = ei_unique_ptr_t(s_tflite_arena, [](void*){});
-        return EI_IMPULSE_OK;
+#ifdef EI_CLASSIFIER_ALLOCATION_STATIC
+    // Assign a no-op lambda to the "free" function in case of static arena
+#if defined (EI_TENSOR_ARENA_LOCATION)
+    static uint8_t tensor_arena[EI_CLASSIFIER_TFLITE_LARGEST_ARENA_SIZE] ALIGN(16) DEFINE_SECTION(STRINGIZE_VALUE_OF(EI_TENSOR_ARENA_LOCATION));
+#else
+    static uint8_t tensor_arena[EI_CLASSIFIER_TFLITE_LARGEST_ARENA_SIZE] ALIGN(16);
+#endif
+    p_tensor_arena = ei_unique_ptr_t(tensor_arena, [](void*){});
+#else
+    // Create an area of memory to use for input, output, and intermediate arrays.
+    uint8_t *tensor_arena = (uint8_t*)ei_aligned_calloc(16, graph_config->arena_size);
+    if (tensor_arena == NULL) {
+        ei_printf("Failed to allocate TFLite arena (%zu bytes)\n", graph_config->arena_size);
+        return EI_IMPULSE_TFLITE_ARENA_ALLOC_FAILED;
     }
+    p_tensor_arena = ei_unique_ptr_t(tensor_arena, ei_aligned_free);
+#endif
 
-    if (!s_tflite_arena) {
-        s_tflite_arena = (uint8_t*)ei_aligned_calloc(16, graph_config->arena_size);
-        if (s_tflite_arena == NULL) {
-            ei_printf("Failed to allocate TFLite arena (%zu bytes)\n", graph_config->arena_size);
-            return EI_IMPULSE_TFLITE_ARENA_ALLOC_FAILED;
-        }
+    static bool tflite_first_run = true;
+    static uint8_t *model_arr = NULL;
+
+    if (model_arr != graph_config->model) {
+        tflite_first_run = true;
+        model_arr = (uint8_t*)graph_config->model;
     }
-    p_tensor_arena = ei_unique_ptr_t(s_tflite_arena, [](void*){});
 
     static const tflite::Model* model = nullptr;
-    model = tflite::GetModel(graph_config->model);
-    if (model->version() != TFLITE_SCHEMA_VERSION) {
-        ei_printf(
-            "Model provided is schema version %d not equal to supported version %d.\n",
-            model->version(), TFLITE_SCHEMA_VERSION);
-        return EI_IMPULSE_TFLITE_ERROR;
+
+    // ======
+    // Initialization code start
+    // This part can be run once, but that would require the TFLite arena
+    // to be allocated at all times, which is not ideal (e.g. when doing MFCC)
+    // ======
+    if (tflite_first_run) {
+        // Map the model into a usable data structure. This doesn't involve any
+        // copying or parsing, it's a very lightweight operation.
+        model = tflite::GetModel(graph_config->model);
+        if (model->version() != TFLITE_SCHEMA_VERSION) {
+            ei_printf(
+                "Model provided is schema version %d not equal "
+                "to supported version %d.",
+                model->version(), TFLITE_SCHEMA_VERSION);
+            return EI_IMPULSE_TFLITE_ERROR;
+        }
+        tflite_first_run = false;
     }
 
-    static tflite::AllOpsResolver resolver;
+#ifdef EI_TFLITE_RESOLVER
+    EI_TFLITE_RESOLVER
+#else
+    static tflite::AllOpsResolver resolver; // needs static to match the life of the interpreter
+#endif
 
-    s_persistent_interpreter = new tflite::MicroInterpreter(
-        model, resolver, s_tflite_arena, graph_config->arena_size, nullptr, nullptr);
+    // Build an interpreter to run the model with.
+    // only create profiler when enabled
+#ifdef EI_CLASSIFIER_ENABLE_PROFILER
+    tflite::MicroProfiler *profiler = new tflite::MicroProfiler;
 
-    *micro_interpreter = s_persistent_interpreter;
+    tflite::MicroInterpreter *interpreter = new tflite::MicroInterpreter(
+        model, resolver, tensor_arena, graph_config->arena_size, nullptr, profiler);
 
-    TfLiteStatus allocate_status = s_persistent_interpreter->AllocateTensors(true);
+    *micro_profiler = (void*)profiler;
+#else
+    tflite::MicroInterpreter *interpreter = new tflite::MicroInterpreter(
+        model, resolver, tensor_arena, graph_config->arena_size, nullptr, nullptr);
+
+    micro_profiler = nullptr;
+#endif
+
+    *micro_interpreter = interpreter;
+
+    // Allocate memory from the tensor_arena for the model's tensors.
+    TfLiteStatus allocate_status = interpreter->AllocateTensors(true);
     if (allocate_status != kTfLiteOk) {
-        ei_printf("AllocateTensors() failed\n");
+        ei_printf("AllocateTensors() failed");
         return EI_IMPULSE_TFLITE_ERROR;
     }
 
-    s_persistent_input = s_persistent_interpreter->input(0);
-    *input = s_persistent_input;
-    for (uint8_t i = 0; i < block_config->output_tensors_size && i < 8; i++) {
-        s_persistent_outputs[i] = s_persistent_interpreter->output(block_config->output_tensors_indices[i]);
-        outputs[i] = s_persistent_outputs[i];
+    // Obtain pointers to the model's input and output tensors.
+    *input = interpreter->input(0);
+    for (uint8_t i = 0; i < block_config->output_tensors_size; i++) {
+        outputs[i] = interpreter->output(block_config->output_tensors_indices[i]);
     }
 
-    s_persistent_ready = true;
+    if (tflite_first_run) {
+        tflite_first_run = false;
+    }
+
     return EI_IMPULSE_OK;
 }
 
@@ -192,7 +224,7 @@ static EI_IMPULSE_ERROR inference_tflite_run(
     // Run inference, and report any error
     TfLiteStatus invoke_status = interpreter->Invoke();
     if (invoke_status != kTfLiteOk) {
-        if (interpreter != s_persistent_interpreter) delete interpreter;
+        delete interpreter;
         ei_printf("Invoke failed (%d)\n", invoke_status);
         return EI_IMPULSE_TFLITE_ERROR;
     }
@@ -280,7 +312,7 @@ EI_IMPULSE_ERROR run_nn_inference_from_dsp(
         return output_res;
     }
 
-    if (interpreter != s_persistent_interpreter) delete interpreter;
+    delete interpreter;
     ei_free(outputs);
 
     return EI_IMPULSE_OK;
@@ -395,7 +427,7 @@ EI_IMPULSE_ERROR run_nn_inference(
         result->_raw_outputs[learn_block_index + output_ix].blockId = block_config->block_id + output_ix;
     }
 
-    if (interpreter != s_persistent_interpreter) delete interpreter;
+    delete interpreter;
     ei_free(outputs);
 
     if (run_res != EI_IMPULSE_OK) {
@@ -533,7 +565,7 @@ EI_IMPULSE_ERROR run_nn_inference_image_quantized(
         result->_raw_outputs[learn_block_index + output_ix].blockId = block_config->block_id + output_ix;
     }
 
-    if (interpreter != s_persistent_interpreter) delete interpreter;
+    delete interpreter;
     ei_free(outputs);
 
     if (run_res != EI_IMPULSE_OK) {

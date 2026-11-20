@@ -21,9 +21,9 @@ class TestServerEndpoints(unittest.TestCase):
         self.orig_auth_token = server.SERVER_AUTH_TOKEN
         self.orig_tcp_token = server.TCP_STREAM_TOKEN
         server.SERVER_AUTH_TOKEN = ""  # Default unauthenticated for generic route tests
-        server.TCP_STREAM_TOKEN = ""
+        server.TCP_STREAM_TOKEN = "ESP32_AI_STREAM_PSK_DEFAULT_2026"
 
-        # Chuyển hướng SESSION_FILE và EVENTS_FILE sang file tạm riêng để không bao giờ ghi đè lịch sử thật
+        # Chuyển hướng SESSION_FILE, EVENTS_FILE và STATE_FILE sang file tạm riêng để không bao giờ ghi đè file thật
         self.temp_session_file = Path(__file__).resolve().parent / "temp_test_session_history.json"
         self.orig_session_file = server.SESSION_FILE
         server.SESSION_FILE = self.temp_session_file
@@ -31,6 +31,10 @@ class TestServerEndpoints(unittest.TestCase):
         self.temp_events_file = Path(__file__).resolve().parent / "temp_test_detection_events.jsonl"
         self.orig_events_file = server.EVENTS_FILE
         server.EVENTS_FILE = self.temp_events_file
+
+        self.temp_state_file = Path(__file__).resolve().parent / "temp_test_server_state.json"
+        self.orig_state_file = server.STATE_FILE
+        server.STATE_FILE = self.temp_state_file
 
         # Đánh dấu tcp_server_ready = True cho test client Flask
         self.orig_tcp_ready = server.tcp_server_ready
@@ -57,7 +61,7 @@ class TestServerEndpoints(unittest.TestCase):
         server.TCP_STREAM_TOKEN = self.orig_tcp_token
         server.tcp_server_ready = self.orig_tcp_ready
 
-        # Dọn dẹp file tạm và khôi phục SESSION_FILE & EVENTS_FILE gốc
+        # Dọn dẹp file tạm và khôi phục SESSION_FILE, EVENTS_FILE, STATE_FILE gốc
         if self.temp_session_file.exists():
             try:
                 self.temp_session_file.unlink()
@@ -71,6 +75,13 @@ class TestServerEndpoints(unittest.TestCase):
             except Exception:
                 pass
         server.EVENTS_FILE = self.orig_events_file
+
+        if self.temp_state_file.exists():
+            try:
+                self.temp_state_file.unlink()
+            except Exception:
+                pass
+        server.STATE_FILE = self.orig_state_file
 
         # Khôi phục trạng thái bộ nhớ ban đầu
         with server.data_lock:
@@ -340,32 +351,158 @@ class TestServerEndpoints(unittest.TestCase):
             dummy_conn.close()
 
     def test_cpp_stream_packet_header_binary_layout(self):
-        """Kiểm tra chính xác layout nhị phân của StreamPacketHeader khớp 100% với struct C++ trên ESP32."""
-        # Struct C++ trong main.cpp:
-        # struct __attribute__((packed)) StreamPacketHeader {
-        #     uint32_t magic;      // 0..3 (4B)
-        #     uint16_t epoch;      // 4..5 (2B)
-        #     uint16_t cs;         // 6..7 (2B)
-        #     uint16_t cn;         // 8..9 (2B)
-        #     uint16_t fps;        // 10..11 (2B)
-        #     uint16_t ai_time_ms; // 12..13 (2B)
-        #     uint16_t version;    // 14..15 (2B)
-        #     uint32_t ts;         // 16..19 (4B)
-        #     uint32_t tn;         // 20..23 (4B)
-        #     uint32_t jpg_len;    // 24..27 (4B)
-        # }; // Total: 28 bytes
-        fmt = "<I6H3I"
-        self.assertEqual(struct.calcsize(fmt), 28)
-        self.assertEqual(struct.calcsize("<I"), 4)       # magic @ offset 0
-        self.assertEqual(struct.calcsize("<IH"), 6)      # epoch @ offset 4
-        self.assertEqual(struct.calcsize("<I2H"), 8)     # cs @ offset 6
-        self.assertEqual(struct.calcsize("<I3H"), 10)    # cn @ offset 8
-        self.assertEqual(struct.calcsize("<I4H"), 12)    # fps @ offset 10
-        self.assertEqual(struct.calcsize("<I5H"), 14)    # ai_time_ms @ offset 12
-        self.assertEqual(struct.calcsize("<I6H"), 16)    # version @ offset 14
-        self.assertEqual(struct.calcsize("<I6HI"), 20)   # ts @ offset 16
-        self.assertEqual(struct.calcsize("<I6H2I"), 24)  # tn @ offset 20
-        self.assertEqual(struct.calcsize("<I6H3I"), 28)  # jpg_len @ offset 24
+        """Trích xuất và kiểm tra trực tiếp khai báo StreamPacketHeader từ mã nguồn C++ src/main.cpp đối chiếu với server.py."""
+        cpp_file = PROJECT_ROOT / "src" / "main.cpp"
+        self.assertTrue(cpp_file.exists(), f"Không tìm thấy tệp C++: {cpp_file}")
+
+        with open(cpp_file, "r", encoding="utf-8") as f:
+            code = f.read()
+
+        import re
+        # Tìm khối khai báo struct StreamPacketHeader trong mã C++
+        pattern = r"struct\s+__attribute__\s*\(\s*\(\s*packed\s*\)\s*\)\s+StreamPacketHeader\s*\{([^}]+)\};"
+        match = re.search(pattern, code, re.DOTALL)
+        self.assertIsNotNone(match, "Không tìm thấy struct __attribute__((packed)) StreamPacketHeader trong src/main.cpp!")
+
+        struct_body = match.group(1)
+        type_size_map = {
+            "uint32_t": (4, "I"),
+            "uint16_t": (2, "H"),
+            "uint8_t": (1, "B")
+        }
+
+        fields = []
+        for line in struct_body.splitlines():
+            line = line.strip()
+            if "//" in line:
+                line = line[:line.index("//")].strip()
+            if not line:
+                continue
+            m = re.match(r"(uint\d+_t)\s+(\w+)\s*;", line)
+            if m:
+                c_type, field_name = m.groups()
+                size, fmt_char = type_size_map[c_type]
+                fields.append((c_type, field_name, size, fmt_char))
+
+        self.assertEqual(len(fields), 10, f"Số lượng trường C++ ({len(fields)}) không đúng chuẩn 10 trường!")
+
+        # Tổng kích thước struct C++ phải đúng 28 bytes
+        c_total_size = sum(f[2] for f in fields)
+        self.assertEqual(c_total_size, 28, f"Tổng kích thước struct C++ ({c_total_size} bytes) phải bằng 28 bytes!")
+
+        expected_c_fields = [
+            ("uint32_t", "magic", 4, 0),
+            ("uint16_t", "epoch", 2, 4),
+            ("uint16_t", "cs", 2, 6),
+            ("uint16_t", "cn", 2, 8),
+            ("uint16_t", "fps", 2, 10),
+            ("uint16_t", "ai_time_ms", 2, 12),
+            ("uint16_t", "version", 2, 14),
+            ("uint32_t", "ts", 4, 16),
+            ("uint32_t", "tn", 4, 20),
+            ("uint32_t", "jpg_len", 4, 24),
+        ]
+
+        curr_offset = 0
+        constructed_py_fmt = "<"
+        for i, (expected_type, expected_name, expected_size, expected_off) in enumerate(expected_c_fields):
+            actual_type, actual_name, actual_size, fmt_char = fields[i]
+            self.assertEqual(actual_type, expected_type, f"Trường {actual_name}: kiểu C++ {actual_type} != {expected_type}")
+            self.assertEqual(actual_name, expected_name, f"Tên trường {actual_name} != {expected_name}")
+            self.assertEqual(actual_size, expected_size, f"Kích thước trường {actual_name} != {expected_size}")
+            self.assertEqual(curr_offset, expected_off, f"Offset trường {actual_name} ({curr_offset}) != {expected_off}")
+            curr_offset += actual_size
+            constructed_py_fmt += fmt_char
+
+        # Đối chiếu format tạo ra từ parser C++ với HEADER_FMT thực tế của server
+        self.assertEqual(struct.calcsize(constructed_py_fmt), 28)
+        self.assertEqual(struct.calcsize(server.HEADER_FMT), 28)
+
+    def test_tcp_challenge_response_authentication(self):
+        """Kiểm tra cơ chế bắt tay Challenge-Response không truyền token nguyên văn (chống nghe lén)."""
+        server.TCP_STREAM_TOKEN = "psk_secret_key_999"
+        srv_sock, client_sock = socket.socketpair()
+
+        try:
+            # Gửi frame hợp lệ sau khi xác thực
+            hdr = struct.pack("<I6H3I", server.MAGIC_V3, 0, 1, 1, 200, 40, server.PROTOCOL_VERSION, 7, 3, 10)
+
+            # Mô phỏng client nhận challenge từ server và tính response
+            import hashlib
+            def client_run():
+                challenge_msg = client_sock.recv(128).decode('utf-8')
+                self.assertTrue(challenge_msg.startswith("CHALLENGE:"))
+                nonce = challenge_msg.strip().split(":")[1]
+                resp_hash = hashlib.sha256(f"{nonce}:psk_secret_key_999".encode('utf-8')).hexdigest()
+                client_sock.sendall(f"AUTH:{resp_hash}\n".encode('utf-8') + hdr + b"0123456789")
+                client_sock.shutdown(socket.SHUT_WR)
+
+            import threading
+            t = threading.Thread(target=client_run)
+            t.start()
+
+            server.stream_client_handler(srv_sock, ("192.168.1.110", 61000))
+            t.join()
+
+            self.assertEqual(server.current_data["ts"], 7)
+            self.assertEqual(server.current_data["tn"], 3)
+        finally:
+            client_sock.close()
+
+    def test_server_epoch_preserved_on_restart(self):
+        """Khởi động lại server không làm reset số đếm ESP32 nếu ESP32 đang chạy ở epoch lớn hơn hoặc bằng."""
+        server.server_epoch = 0
+        srv_sock, client_sock = socket.socketpair()
+
+        try:
+            # ESP32 gửi gói với epoch = 5 và tổng số đếm 250 screws, 120 nuts
+            hdr = struct.pack("<I6H3I", server.MAGIC_V3, 5, 2, 1, 210, 42, server.PROTOCOL_VERSION, 250, 120, 10)
+
+            def client_run():
+                client_sock.recv(128)  # Đọc challenge
+                # Gửi token
+                client_sock.sendall(f"AUTH:{server.TCP_STREAM_TOKEN}\n".encode('utf-8') + hdr + b"0123456789")
+                # Đọc xem server có gửi gói ACK reset không (nếu gửi là lỗi!)
+                client_sock.settimeout(0.1)
+                try:
+                    ack = client_sock.recv(4)
+                except Exception:
+                    ack = b""
+                self.assertEqual(ack, b"", "Server KHÔNG ĐƯỢC gửi gói ACK reset khi ESP32 có epoch >= server_epoch!")
+                client_sock.shutdown(socket.SHUT_WR)
+
+            import threading
+            t = threading.Thread(target=client_run)
+            t.start()
+
+            server.stream_client_handler(srv_sock, ("192.168.1.111", 61001))
+            t.join()
+
+            # Server phải tự động đồng bộ theo epoch 5 của ESP32 và giữ nguyên số đếm
+            self.assertEqual(server.server_epoch, 5)
+            self.assertEqual(server.current_data["ts"], 250)
+            self.assertEqual(server.current_data["tn"], 120)
+        finally:
+            client_sock.close()
+
+    def test_event_counter_preserved_after_restart(self):
+        """Kiểm tra event_id_counter nạp tiếp tục từ giá trị lớn nhất trong tệp JSONL sau khi khởi động lại."""
+        # Ghi trước một vài sự kiện có ID cao vào temp_events_file
+        with open(self.temp_events_file, "w", encoding="utf-8") as f:
+            f.write(json.dumps({"id": 100, "total_s": 50, "total_n": 20}) + "\n")
+            f.write(json.dumps({"id": 142, "total_s": 75, "total_n": 35}) + "\n")
+
+        # Gọi hàm nạp trạng thái server
+        server.event_id_counter = 0
+        server.load_server_state()
+
+        # event_id_counter phải đạt ít nhất 142
+        self.assertGreaterEqual(server.event_id_counter, 142)
+
+        # Ghi nhận sự kiện tiếp theo phải có ID = 143 (không bị trùng ID cũ)
+        with server.frame_cond:
+            server.check_and_record_event(80, 40)
+        self.assertEqual(server.event_id_counter, 143)
 
     def test_reset_method_post_and_get(self):
         """Kiểm tra endpoint /reset hỗ trợ chuẩn REST (POST) và tương thích ngược (GET)."""

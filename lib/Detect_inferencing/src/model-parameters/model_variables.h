@@ -68,7 +68,7 @@ const uint8_t ei_dsp_blocks_1071739_1_size = 1;
 ei_model_dsp_t ei_dsp_blocks_1071739_1[ei_dsp_blocks_1071739_1_size] = {
     { // DSP block 2
         2,
-        16384, // output size
+        20736, // output size
         &extract_image_features, // DSP function pointer
         (void*)&ei_dsp_config_1071739_2, // pointer to config struct
         ei_dsp_config_1071739_2_axes, // array of offsets into the input stream, one for each axis
@@ -114,8 +114,8 @@ const ei_learning_block_t ei_learning_blocks_1071739_1[ei_learning_blocks_107173
 
 ei_fill_result_fomo_i8_config_t ei_fill_result_fomo_i8_config_1071739_3 = {
     .threshold = 0.5,
-    .out_width = 16,
-    .out_height = 16,
+    .out_width = 18,
+    .out_height = 18,
     .object_detection_count = 10,
     .zero_point = -128,
     .scale = 0.00390625
@@ -145,14 +145,14 @@ const ei_impulse_t impulse_1071739_1 = {
     .project_name = "Detect",
     .impulse_id = 1,
     .impulse_name = "Impulse #1",
-    .deploy_version = 4,
+    .deploy_version = 5,
 
-    .nn_input_frame_size = 16384,
-    .raw_sample_count = 16384,
+    .nn_input_frame_size = 20736,
+    .raw_sample_count = 20736,
     .raw_samples_per_frame = 1,
-    .dsp_input_frame_size = 16384 * 1,
-    .input_width = 128,
-    .input_height = 128,
+    .dsp_input_frame_size = 20736 * 1,
+    .input_width = 144,
+    .input_height = 144,
     .input_frames = 1,
     .interval_ms = 1,
     .frequency = 0,
@@ -172,7 +172,7 @@ const ei_impulse_t impulse_1071739_1 = {
 
     .sensor = EI_CLASSIFIER_SENSOR_CAMERA,
     .fusion_string = "image",
-    .slice_size = (16384/4),
+    .slice_size = (20736/4),
     .slices_per_model_window = 4,
 
     .has_anomaly = EI_ANOMALY_TYPE_UNKNOWN,

@@ -74,8 +74,6 @@ extern "C" {
 extern void ei_printf(const char *format, ...);
 #endif
 
-extern "C" int8_t *g_fast_int8_input_buf;
-
 #ifdef __cplusplus
 namespace {
 #endif // __cplusplus
@@ -1266,11 +1264,6 @@ __attribute__((unused)) int extract_drpai_features_quantized(signal_t *signal, m
 
 __attribute__((unused)) int extract_image_features_quantized(signal_t *signal, matrix_i8_t *output_matrix, void *config_ptr, float scale, float zero_point, const float frequency,
                                                              int image_scaling) {
-    if (::g_fast_int8_input_buf != nullptr && output_matrix != nullptr && output_matrix->buffer != nullptr) {
-        memcpy(output_matrix->buffer, ::g_fast_int8_input_buf, signal->total_length);
-        return EIDSP_OK;
-    }
-
     ei_dsp_config_image_t config = *((ei_dsp_config_image_t*)config_ptr);
 
     int16_t channel_count = strcmp(config.channels, "Grayscale") == 0 ? 1 : 3;

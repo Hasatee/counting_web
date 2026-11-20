@@ -27,6 +27,7 @@ venv/
 src/wifi_credentials.h
 
 # Server runtime generated files / test snapshots
+server_state.json
 session_history.json
 detection_events.jsonl
 *.jsonl

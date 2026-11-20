@@ -37,5 +37,5 @@
 
 // Token xác thực kết nối TCP Stream (chống thiết bị lạ giả mạo stream trong LAN)
 #ifndef TCP_STREAM_TOKEN
-#define TCP_STREAM_TOKEN ""
+#define TCP_STREAM_TOKEN "ESP32_AI_STREAM_PSK_DEFAULT_2026"
 #endif

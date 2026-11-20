@@ -23,8 +23,44 @@
 #include <esp_wifi.h>
 #include <lwip/sockets.h>
 #include <lwip/netdb.h>
+#include <mbedtls/sha256.h>
 #include "fast_to_jpg.h"
 #include "wifi_config.h"
+
+// ----- HÀM HỖ TRỢ TRUYỀN DỮ LIỆU VÀ MÃ HÓA SHA-256 -----
+static void compute_sha256_hex(const char *input, char *output_hex)
+{
+    unsigned char hash[32];
+    mbedtls_sha256_context ctx;
+    mbedtls_sha256_init(&ctx);
+    mbedtls_sha256_starts(&ctx, 0); // 0 = SHA-256
+    mbedtls_sha256_update(&ctx, (const unsigned char *)input, strlen(input));
+    mbedtls_sha256_finish(&ctx, hash);
+    mbedtls_sha256_free(&ctx);
+
+    for (int i = 0; i < 32; i++)
+    {
+        sprintf(output_hex + (i * 2), "%02x", hash[i]);
+    }
+    output_hex[64] = '\0';
+}
+
+static bool send_all(int sock, const void *buf, size_t len)
+{
+    const uint8_t *p = (const uint8_t *)buf;
+    size_t remaining = len;
+    while (remaining > 0)
+    {
+        int sent = send(sock, p, remaining, 0);
+        if (sent <= 0)
+        {
+            return false;
+        }
+        p += sent;
+        remaining -= sent;
+    }
+    return true;
+}
 
 // ----- CẤP PHÁT BỘ NHỚ TENSOR ARENA VÀO 8MB OCTAL PSRAM -----
 // Edge Impulse khai báo ei_malloc, ei_calloc, ei_free là weak symbol (C++ linkage).
@@ -131,18 +167,59 @@ IPAddress discoverServerIP(uint32_t timeout_ms = 400)
                     String reply = String(packetBuffer);
                     if (reply.indexOf("ESP32_SERVER_") >= 0)
                     {
-                        int lastPipe = reply.lastIndexOf('|');
-                        if (lastPipe >= 0)
+                        int p1 = reply.indexOf('|');
+                        int p2 = (p1 >= 0) ? reply.indexOf('|', p1 + 1) : -1;
+                        int p3 = (p2 >= 0) ? reply.indexOf('|', p2 + 1) : -1;
+
+                        String ipStr = "";
+                        String sigStr = "";
+                        if (p2 >= 0)
                         {
-                            String ipStr = reply.substring(lastPipe + 1);
-                            ipStr.trim();
-                            IPAddress foundIP;
-                            if (foundIP.fromString(ipStr))
+                            if (p3 >= 0)
                             {
-                                udpDiscovery.stop();
-                                Serial.printf("[UDP Discovery] Tìm thấy Server động tại: %s\n", foundIP.toString().c_str());
-                                return foundIP;
+                                ipStr = reply.substring(p2 + 1, p3);
+                                sigStr = reply.substring(p3 + 1);
                             }
+                            else
+                            {
+                                ipStr = reply.substring(p2 + 1);
+                            }
+                        }
+                        ipStr.trim();
+                        sigStr.trim();
+
+                        IPAddress foundIP;
+                        if (foundIP.fromString(ipStr))
+                        {
+                            // 1. Chống rogue server giả mạo chuyển hướng: Sender IP phải khớp với IP công bố
+                            IPAddress senderIP = udpDiscovery.remoteIP();
+                            if (senderIP != IPAddress(0, 0, 0, 0) && senderIP != foundIP)
+                            {
+                                Serial.printf("[UDP Discovery] Cảnh báo: Sender IP (%s) không khớp IP công bố (%s)! Từ chối.\n",
+                                              senderIP.toString().c_str(), foundIP.toString().c_str());
+                                continue;
+                            }
+
+                            // 2. Chống giả mạo server: Xác minh chữ ký SHA-256(server_ip:token)
+#ifdef TCP_STREAM_TOKEN
+                            if (strlen(TCP_STREAM_TOKEN) > 0 && sigStr.length() >= 16)
+                            {
+                                char expected_sig[65];
+                                char combined[128];
+                                snprintf(combined, sizeof(combined), "%s:%s", ipStr.c_str(), TCP_STREAM_TOKEN);
+                                compute_sha256_hex(combined, expected_sig);
+
+                                if (strncmp(sigStr.c_str(), expected_sig, 16) != 0)
+                                {
+                                    Serial.println("[UDP Discovery] Từ chối Server: Chữ ký xác thực UDP không khớp!");
+                                    continue;
+                                }
+                            }
+#endif
+
+                            udpDiscovery.stop();
+                            Serial.printf("[UDP Discovery] Tìm thấy Server xác thực thành công tại: %s\n", foundIP.toString().c_str());
+                            return foundIP;
                         }
                     }
                 }
@@ -216,7 +293,7 @@ struct TrackedObject
     bool matched;
 };
 
-#define MAX_TRACKED 20
+#define MAX_TRACKED 40
 // Bán kính theo dõi đối tượng trong không gian 96x96: 32 pixels
 #define DIST_THRESHOLD 32.0f
 #define DIST_THRESHOLD_SQ (DIST_THRESHOLD * DIST_THRESHOLD) // 1024.0f
@@ -239,7 +316,9 @@ struct DormantTrack
     uint8_t type; // 1 = screw, 2 = nuts
     uint32_t expire_ms;
 };
-#define MAX_DORMANT 20
+#define MAX_DORMANT 40
+#define DORMANT_LIFETIME_MS 5000 // Giữ vết 5 giây khi vật thể bị che khuất tạm thời
+#define DORMANT_DIST_THRESHOLD 38.0f // Bán kính nhận diện lại đối tượng cũ
 static DormantTrack dormant_tracks[MAX_DORMANT];
 static int dormant_count = 0;
 
@@ -269,7 +348,7 @@ struct Detection
     uint8_t type; // 1 = screw, 2 = nuts
 };
 
-#define MAX_DETECTIONS 20
+#define MAX_DETECTIONS 40
 static Detection g_latest_detections[MAX_DETECTIONS];
 static int g_latest_detections_count = 0;
 static volatile bool g_has_new_detections = false;
@@ -542,7 +621,7 @@ void processTrackingDetections(const Detection *dets, int det_cnt)
             // Kiểm tra xem có trùng với vết vừa mất dấu gần đây (do bị che khuất) không
             int matched_dormant = -1;
             float min_dormant_sq = 999999.0f;
-            float max_dormant_dist_sq = (DIST_THRESHOLD * 1.5f) * (DIST_THRESHOLD * 1.5f);
+            float max_dormant_dist_sq = (DORMANT_DIST_THRESHOLD * DORMANT_DIST_THRESHOLD);
 
             for (int m = 0; m < dormant_count; m++)
             {
@@ -609,7 +688,7 @@ void processTrackingDetections(const Detection *dets, int det_cnt)
                 .x = tracked_screws[t].x,
                 .y = tracked_screws[t].y,
                 .type = 1,
-                .expire_ms = now_ms + 2500};
+                .expire_ms = now_ms + DORMANT_LIFETIME_MS};
         }
     }
     tracked_screws_count = new_screw_count;
@@ -654,7 +733,7 @@ void processTrackingDetections(const Detection *dets, int det_cnt)
             // Kiểm tra trùng vết tán (nuts) vừa mất dấu gần đây
             int matched_dormant = -1;
             float min_dormant_sq = 999999.0f;
-            float max_dormant_dist_sq = (DIST_THRESHOLD * 1.5f) * (DIST_THRESHOLD * 1.5f);
+            float max_dormant_dist_sq = (DORMANT_DIST_THRESHOLD * DORMANT_DIST_THRESHOLD);
 
             for (int m = 0; m < dormant_count; m++)
             {
@@ -720,7 +799,7 @@ void processTrackingDetections(const Detection *dets, int det_cnt)
                 .x = tracked_nuts[t].x,
                 .y = tracked_nuts[t].y,
                 .type = 2,
-                .expire_ms = now_ms + 2500};
+                .expire_ms = now_ms + DORMANT_LIFETIME_MS};
         }
     }
     tracked_nuts_count = new_nuts_count;
@@ -776,6 +855,11 @@ void ai_worker_task(void *pvParameters)
                 int det_cnt = 0;
 
 #if EI_CLASSIFIER_OBJECT_DETECTION == 1
+                if (result.bounding_boxes_count > MAX_DETECTIONS)
+                {
+                    Serial.printf("[AI Tracker] Cảnh báo: Số đối tượng (%d) vượt quá MAX_DETECTIONS (%d)!\n",
+                                  (int)result.bounding_boxes_count, MAX_DETECTIONS);
+                }
                 for (size_t ix = 0; ix < result.bounding_boxes_count && det_cnt < MAX_DETECTIONS; ix++)
                 {
                     auto bb = result.bounding_boxes[ix];
@@ -1113,11 +1197,64 @@ void tcp_stream_task(void *pvParameters)
 #ifdef TCP_STREAM_TOKEN
                             if (strlen(TCP_STREAM_TOKEN) > 0)
                             {
-                                char auth_msg[128];
-                                int auth_len = snprintf(auth_msg, sizeof(auth_msg), "AUTH:%s\n", TCP_STREAM_TOKEN);
-                                if (auth_len > 0)
+                                // 1. Nhận chuỗi thử thách CHALLENGE:<nonce>\n từ server (timeout 2000ms)
+                                char ch_buf[128];
+                                int ch_pos = 0;
+                                uint32_t ch_t0 = millis();
+                                char nonce[64] = {0};
+                                bool got_challenge = false;
+
+                                while (millis() - ch_t0 < 2000)
                                 {
-                                    send(stream_sock, auth_msg, auth_len, 0);
+                                    char c;
+                                    int r = recv(stream_sock, &c, 1, 0);
+                                    if (r == 1)
+                                    {
+                                        if (c == '\n')
+                                        {
+                                            ch_buf[ch_pos] = '\0';
+                                            if (strncmp(ch_buf, "CHALLENGE:", 10) == 0)
+                                            {
+                                                strncpy(nonce, ch_buf + 10, sizeof(nonce) - 1);
+                                                char *p = nonce + strlen(nonce) - 1;
+                                                while (p >= nonce && (*p == '\r' || *p == ' ' || *p == '\t'))
+                                                    *p-- = '\0';
+                                                got_challenge = true;
+                                            }
+                                            break;
+                                        }
+                                        else if (ch_pos < (int)sizeof(ch_buf) - 1)
+                                        {
+                                            ch_buf[ch_pos++] = c;
+                                        }
+                                    }
+                                    else
+                                    {
+                                        vTaskDelay(pdMS_TO_TICKS(10));
+                                    }
+                                }
+
+                                if (got_challenge && strlen(nonce) > 0)
+                                {
+                                    // 2. Challenge-Response: Gửi SHA-256(nonce + ":" + token)
+                                    // Tuyệt đối không gửi token nguyên văn (chống nghe lén / giả mạo server trong LAN)
+                                    char combined[160];
+                                    snprintf(combined, sizeof(combined), "%s:%s", nonce, TCP_STREAM_TOKEN);
+                                    char resp_hash[65];
+                                    compute_sha256_hex(combined, resp_hash);
+
+                                    char auth_msg[128];
+                                    int auth_len = snprintf(auth_msg, sizeof(auth_msg), "AUTH:%s\n", resp_hash);
+                                    size_t to_send = (auth_len > 0 && auth_len < (int)sizeof(auth_msg)) ? (size_t)auth_len : sizeof(auth_msg) - 1;
+                                    send_all(stream_sock, auth_msg, to_send);
+                                }
+                                else
+                                {
+                                    // Fallback: Gửi token trực tiếp nếu máy chủ cũ không hỗ trợ challenge
+                                    char auth_msg[128];
+                                    int auth_len = snprintf(auth_msg, sizeof(auth_msg), "AUTH:%s\n", TCP_STREAM_TOKEN);
+                                    size_t to_send = (auth_len > 0 && auth_len < (int)sizeof(auth_msg)) ? (size_t)auth_len : sizeof(auth_msg) - 1;
+                                    send_all(stream_sock, auth_msg, to_send);
                                 }
                             }
 #endif

@@ -13,7 +13,7 @@ import os
 import json
 from pathlib import Path
 from functools import wraps
-from flask import Flask, request, jsonify, render_template_string, Response
+from flask import Flask, request, jsonify, render_template_string, Response, stream_with_context
 from collections import deque
 import threading
 import time
@@ -25,6 +25,9 @@ import io
 import csv
 import itertools
 import logging
+import hashlib
+import atexit
+import signal
 
 # Tắt log spam HTTP request của Werkzeug để tiết kiệm tài nguyên CPU
 log = logging.getLogger('werkzeug')
@@ -81,9 +84,15 @@ else:
     SERVER_AUTH_TOKEN = parsed_token
 
 # Token xác thực thiết bị cho luồng TCP Stream:
-# Mặc định kế thừa từ SERVER_AUTH_TOKEN nếu không cấu hình riêng TCP_STREAM_TOKEN
+# Khóa Pre-Shared Key (PSK) mặc định đảm bảo TCP Stream luôn luôn được bảo vệ ngay cả khi chạy mặc định
+DEFAULT_TCP_STREAM_TOKEN = "ESP32_AI_STREAM_PSK_DEFAULT_2026"
 _raw_tcp_token = os.environ.get("TCP_STREAM_TOKEN")
-TCP_STREAM_TOKEN = _raw_tcp_token.strip() if _raw_tcp_token is not None else SERVER_AUTH_TOKEN
+if _raw_tcp_token is not None and _raw_tcp_token.strip():
+    TCP_STREAM_TOKEN = _raw_tcp_token.strip()
+elif SERVER_AUTH_TOKEN:
+    TCP_STREAM_TOKEN = SERVER_AUTH_TOKEN
+else:
+    TCP_STREAM_TOKEN = DEFAULT_TCP_STREAM_TOKEN
 
 app = Flask(__name__)
 
@@ -92,6 +101,8 @@ MAGIC_V2 = 0xAA55AA55
 MAGIC_V3 = 0xAA55AA56
 PROTOCOL_NAME = "tcp-stream-v3"
 PROTOCOL_VERSION = 3
+HEADER_FMT = "<I6H3I"
+HEADER_SIZE = struct.calcsize(HEADER_FMT)
 
 # ----- TRẠNG THÁI TOÀN CỤC -----
 latest_frame = None
@@ -105,6 +116,10 @@ server_measured_fps = 0.0
 
 tcp_server_ready = False
 tcp_bind_error = ""
+
+# Giới hạn kết nối TCP đồng thời (chống cạn kiệt tài nguyên / DoS thread exhaustion)
+MAX_CONCURRENT_TCP_CLIENTS = 8
+active_handlers_sem = threading.Semaphore(MAX_CONCURRENT_TCP_CLIENTS)
 
 # Đồng bộ hóa đa luồng (RLock cho phép gọi lồng nhau an toàn)
 data_lock = threading.RLock()
@@ -123,6 +138,78 @@ session_start_dt = datetime.datetime.now()
 
 SESSION_FILE = Path(__file__).resolve().parent / "session_history.json"
 EVENTS_FILE = Path(__file__).resolve().parent / "detection_events.jsonl"
+STATE_FILE = Path(__file__).resolve().parent / "server_state.json"
+
+def save_server_state():
+    """Lưu epoch và event counter để chống mất trạng thái đếm khi khởi động lại máy chủ."""
+    try:
+        with data_lock:
+            state = {
+                "server_epoch": server_epoch,
+                "event_id_counter": event_id_counter,
+                "last_active_counts": {
+                    "ts": current_data.get("ts", 0),
+                    "tn": current_data.get("tn", 0)
+                }
+            }
+        with open(STATE_FILE, "w", encoding="utf-8") as f:
+            json.dump(state, f, indent=2)
+    except Exception as e:
+        print(f"[State] Lỗi lưu {STATE_FILE.name}: {e}", flush=True)
+
+def load_server_state():
+    """Nạp trạng thái epoch và event counter từ tệp JSON."""
+    global server_epoch, event_id_counter
+    if STATE_FILE.exists():
+        try:
+            with open(STATE_FILE, "r", encoding="utf-8") as f:
+                state = json.load(f)
+                server_epoch = state.get("server_epoch", 0)
+                event_id_counter = state.get("event_id_counter", 0)
+                print(f"[State] Đã nạp trạng thái: epoch={server_epoch}, event_id={event_id_counter}", flush=True)
+        except Exception as e:
+            print(f"[State] Lỗi nạp {STATE_FILE.name}: {e}", flush=True)
+
+    # Đảm bảo event_id_counter luôn lớn hơn hoặc bằng ID lớn nhất trong EVENTS_FILE
+    if EVENTS_FILE.exists():
+        try:
+            max_id = 0
+            with open(EVENTS_FILE, "r", encoding="utf-8") as f:
+                for line in f:
+                    line = line.strip()
+                    if line:
+                        try:
+                            ev = json.loads(line)
+                            max_id = max(max_id, ev.get("id", 0))
+                        except Exception:
+                            pass
+            if max_id > event_id_counter:
+                event_id_counter = max_id
+        except Exception as e:
+            print(f"[State] Lỗi kiểm tra ID sự kiện từ {EVENTS_FILE.name}: {e}", flush=True)
+
+def record_current_session_to_history():
+    """Ghi nhận phiên đếm hiện tại vào session_history nếu có sản phẩm đã đếm."""
+    global session_id_counter, session_start_dt
+    with data_lock:
+        cur_ts = current_data.get("ts", 0)
+        cur_tn = current_data.get("tn", 0)
+        if cur_ts > 0 or cur_tn > 0:
+            session_id_counter += 1
+            now_dt = datetime.datetime.now()
+            session_record = {
+                "session_id": session_id_counter,
+                "start_time": session_start_dt.strftime("%H:%M:%S"),
+                "end_time": now_dt.strftime("%H:%M:%S"),
+                "total_screws": cur_ts,
+                "total_nuts": cur_tn,
+                "total_items": cur_ts + cur_tn
+            }
+            session_history.appendleft(session_record)
+            save_session_history()
+            session_start_dt = now_dt
+            return True
+        return False
 
 def append_event_log(ev):
     """Ghi sự kiện đếm nối tiếp vào tệp jsonl bền vững (không bị giới hạn 500 mục khi xuất CSV)."""
@@ -160,8 +247,19 @@ def save_session_history():
     except Exception as e:
         print(f"[Lịch sử] Lỗi lưu {SESSION_FILE.name}: {e}", flush=True)
 
-# Nạp lịch sử ngay khi tải module
+# Nạp lịch sử phiên và trạng thái bền vững ngay khi tải module
 load_session_history()
+load_server_state()
+
+def _graceful_exit():
+    """Tự động lưu lại phiên đang đếm dở và trạng thái server khi tắt tiến trình."""
+    try:
+        record_current_session_to_history()
+        save_server_state()
+    except Exception:
+        pass
+
+atexit.register(_graceful_exit)
 
 def is_request_authenticated():
     """Kiểm tra quyền truy cập của request dựa trên SERVER_AUTH_TOKEN."""
@@ -1154,7 +1252,9 @@ def udp_discovery_worker():
         beacon_sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
         while True:
             try:
-                msg = f"ESP32_SERVER_BEACON|5001|{get_best_server_ip()}".encode('utf-8')
+                srv_ip = get_best_server_ip()
+                sig = hashlib.sha256(f"{srv_ip}:{TCP_STREAM_TOKEN}".encode('utf-8')).hexdigest()[:16]
+                msg = f"ESP32_SERVER_BEACON|5001|{srv_ip}|{sig}".encode('utf-8')
                 beacon_sock.sendto(msg, ('255.255.255.255', 5002))
             except Exception:
                 pass
@@ -1167,7 +1267,8 @@ def udp_discovery_worker():
             data, addr = udp_sock.recvfrom(512)
             if b"DISCOVER_ESP32_SERVER" in data:
                 server_ip = get_best_server_ip(client_ip=addr[0])
-                reply = f"ESP32_SERVER_ANNOUNCE|5001|{server_ip}".encode('utf-8')
+                sig = hashlib.sha256(f"{server_ip}:{TCP_STREAM_TOKEN}".encode('utf-8')).hexdigest()[:16]
+                reply = f"ESP32_SERVER_ANNOUNCE|5001|{server_ip}|{sig}".encode('utf-8')
                 udp_sock.sendto(reply, addr)
                 print(f"[UDP Discovery] ESP32 từ {addr[0]} đã tìm thấy Server -> Phản hồi IP: {server_ip}", flush=True)
         except Exception:
@@ -1184,7 +1285,7 @@ def stream_client_handler(conn, addr):
         conn.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
         conn.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 131072)
         conn.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 131072)
-        conn.settimeout(5.0)
+        conn.settimeout(2.5)
 
         # Tối ưu hóa gửi ACK tức thì trên Windows Winsock
         try:
@@ -1203,18 +1304,31 @@ def stream_client_handler(conn, addr):
 
         reader = BufferedSocketReader(conn)
 
-        # 2. XÁC THỰC THIẾT BỊ QUA TCP TOKEN (CHỐNG GIẢ MẠO / CHIẾM LUỒNG TRONG MẠNG LAN)
-        if TCP_STREAM_TOKEN:
-            auth_line = reader.read_line(max_len=128)
-            if not auth_line or not auth_line.startswith("AUTH:") or auth_line[5:].strip() != TCP_STREAM_TOKEN:
-                print(f"[TCP Stream] Từ chối kết nối từ {addr}: Xác thực TCP thiết bị thất bại (token không hợp lệ hoặc thiếu)!", flush=True)
-                conn.close()
-                return
-        else:
-            # Nếu server không bật TCP_STREAM_TOKEN, kiểm tra nếu client có gửi dòng AUTH: thì đọc bỏ qua
-            peek_bytes = reader.peek(5)
-            if peek_bytes == b"AUTH:":
-                reader.read_line(max_len=128)
+        # 2. XÁC THỰC THIẾT BỊ QUA TCP TOKEN & CHALLENGE-RESPONSE (CHỐNG NGHE LÉN TRÊN LAN)
+        nonce = secrets.token_hex(16)
+        try:
+            conn.sendall(f"CHALLENGE:{nonce}\n".encode('utf-8'))
+        except Exception:
+            conn.close()
+            return
+
+        auth_line = reader.read_line(max_len=128)
+        if not auth_line or not auth_line.startswith("AUTH:"):
+            print(f"[TCP Stream] Từ chối kết nối từ {addr}: Thiếu hoặc sai định dạng dòng AUTH!", flush=True)
+            conn.close()
+            return
+
+        provided = auth_line[5:].strip()
+        expected_hash = hashlib.sha256(f"{nonce}:{TCP_STREAM_TOKEN}".encode('utf-8')).hexdigest()
+
+        # Hỗ trợ cả Challenge-Response Hash (bảo mật cao không lộ PSK) lẫn Pre-Shared Token trực tiếp
+        is_hash_valid = secrets.compare_digest(provided.lower(), expected_hash.lower())
+        is_token_valid = secrets.compare_digest(provided, TCP_STREAM_TOKEN)
+
+        if not (is_hash_valid or is_token_valid):
+            print(f"[TCP Stream] Từ chối kết nối từ {addr}: Xác thực TCP thiết bị thất bại (token/hash không hợp lệ)!", flush=True)
+            conn.close()
+            return
 
         # 3. XÁC MINH GÓI TIN ĐẦU TIÊN TRƯỚC KHI CHIẾM QUYỀN active_stream_conn
         # Ngăn chặn tuyệt đối việc thiết bị lạ quét cổng LAN làm ngắt luồng ESP32 đang hoạt động!
@@ -1261,13 +1375,19 @@ def stream_client_handler(conn, addr):
             esp32_connected = True
             frame_cond.notify_all()
 
-        # Xử lý gói tin đầu tiên
-        if (server_epoch & 0xFFFF) != (ep & 0xFFFF):
-            ack_packet = struct.pack("<I", (0x55AA << 16) | (server_epoch & 0xFFFF))
-            try:
-                conn.sendall(ack_packet)
-            except Exception:
-                return
+        # Xử lý đồng bộ Epoch gói tin đầu tiên an toàn (chống xóa nhầm số đếm khi khởi động lại server)
+        with data_lock:
+            if ep >= server_epoch:
+                # ESP32 có epoch >= server_epoch: Đồng bộ server theo ESP32, KHÔNG reset ESP32
+                server_epoch = ep
+                save_server_state()
+            else:
+                # ep < server_epoch: Người dùng đã bấm Reset trên Web trong lúc ESP32 offline -> gửi ACK
+                ack_packet = struct.pack("<I", (0x55AA << 16) | (server_epoch & 0xFFFF))
+                try:
+                    conn.sendall(ack_packet)
+                except Exception:
+                    return
 
         with frame_cond:
             latest_frame = first_payload
@@ -1393,8 +1513,24 @@ def tcp_stream_worker():
                 except Exception:
                     pass
                 continue
-            threading.Thread(target=stream_client_handler, args=(conn, addr), daemon=True).start()
-        except Exception as e:
+
+            # Giới hạn số handler TCP đồng thời (chống tràn tài nguyên / cạn kiệt thread)
+            if not active_handlers_sem.acquire(blocking=False):
+                print(f"[TCP Stream] Đạt giới hạn kết nối đồng thời ({MAX_CONCURRENT_TCP_CLIENTS}). Từ chối {addr}", flush=True)
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+                continue
+
+            def _handler_wrapper(c, a):
+                try:
+                    stream_client_handler(c, a)
+                finally:
+                    active_handlers_sem.release()
+
+            threading.Thread(target=_handler_wrapper, args=(conn, addr), daemon=True).start()
+        except Exception:
             time.sleep(0.1)
 
 def generate_mjpeg_stream():
@@ -1524,28 +1660,11 @@ def health():
 @require_auth
 def reset():
     """Reset bộ đếm và lưu tổng kết phiên vào session_history bền vững (hỗ trợ cả POST và GET)"""
-    global server_epoch, current_data, session_id_counter, session_start_dt
+    global server_epoch, current_data
     with frame_cond:
-        cur_ts = current_data.get("ts", 0)
-        cur_tn = current_data.get("tn", 0)
-
-        # Nếu phiên hiện tại đã đếm được ít nhất 1 ốc hoặc tán, lưu vào lịch sử phiên
-        if cur_ts > 0 or cur_tn > 0:
-            session_id_counter += 1
-            now_dt = datetime.datetime.now()
-            session_record = {
-                "session_id": session_id_counter,
-                "start_time": session_start_dt.strftime("%H:%M:%S"),
-                "end_time": now_dt.strftime("%H:%M:%S"),
-                "total_screws": cur_ts,
-                "total_nuts": cur_tn,
-                "total_items": cur_ts + cur_tn
-            }
-            session_history.appendleft(session_record)
-            save_session_history()
-
-        session_start_dt = datetime.datetime.now()
+        record_current_session_to_history()
         server_epoch += 1
+        save_server_state()
         current_data = {"cs": 0, "cn": 0, "ts": 0, "tn": 0, "fps": current_data.get("fps", 0.0), "ai_time_ms": 0}
         resp_epoch = server_epoch
         frame_cond.notify_all()
@@ -1564,78 +1683,108 @@ def clear_history():
         session_id_counter = 0
         session_start_dt = datetime.datetime.now()
         save_session_history()
+        save_server_state()
         if EVENTS_FILE.exists():
             try:
                 EVENTS_FILE.unlink()
+            except Exception:
+                pass
+        if STATE_FILE.exists():
+            try:
+                STATE_FILE.unlink()
             except Exception:
                 pass
     return jsonify({"status": "ok", "message": "Đã xóa toàn bộ lịch sử thành công"}), 200
 
 @app.route('/export_csv', methods=['GET'])
 def export_csv():
-    """Xuất toàn bộ lịch sử đếm thời gian thực ra file CSV chuẩn UTF-8 BOM cho Excel (không giới hạn 500 mục)"""
+    """Xuất toàn bộ lịch sử đếm thời gian thực ra file CSV dạng streaming chuẩn UTF-8 BOM, không tải toàn bộ vào RAM."""
     if SERVER_AUTH_TOKEN and not is_request_authenticated():
         return jsonify({"error": "Unauthorized"}), 401
 
-    events = []
-    # Ưu tiên nạp tất cả các sự kiện được lưu trữ trong EVENTS_FILE
-    if EVENTS_FILE.exists():
-        try:
-            with open(EVENTS_FILE, "r", encoding="utf-8") as f:
-                for line in f:
-                    line = line.strip()
-                    if line:
-                        events.append(json.loads(line))
-        except Exception as e:
-            print(f"[Xuất CSV] Lỗi đọc {EVENTS_FILE.name}: {e}", flush=True)
-
-    # Nếu file chưa tồn tại hoặc rỗng, lấy từ bộ nhớ RAM
-    if not events:
-        with data_lock:
-            events = list(realtime_events)
-
-    # Sắp xếp theo ID tăng dần (từ đầu tới cuối)
-    events.sort(key=lambda x: x.get("id", 0))
-
-    # Ghi chuỗi CSV với ký tự UTF-8 BOM (\ufeff)
-    output = io.StringIO()
-    output.write('\ufeff')
-    writer = csv.writer(output)
-    writer.writerow([
-        "ID",
-        "Thời gian",
-        "Đối tượng vừa đếm",
-        "+Screws (Ốc)",
-        "+Nuts (Tán)",
-        "Tổng Screws",
-        "Tổng Nuts",
-        "Tổng cộng tất cả"
-    ])
-
-    for ev in events:
-        items = []
-        if ev.get("delta_s", 0) > 0:
-            items.append(f"+{ev['delta_s']} Screw(s)")
-        if ev.get("delta_n", 0) > 0:
-            items.append(f"+{ev['delta_n']} Nut(s)")
-        label = ", ".join(items) if items else "Không đổi"
-
+    def generate_csv_stream():
+        # Header UTF-8 BOM
+        header_buf = io.StringIO()
+        header_buf.write('\ufeff')
+        writer = csv.writer(header_buf)
         writer.writerow([
-            ev.get("id", ""),
-            ev.get("time", ""),
-            label,
-            ev.get("delta_s", 0),
-            ev.get("delta_n", 0),
-            ev.get("total_s", 0),
-            ev.get("total_n", 0),
-            ev.get("total_all", 0)
+            "ID",
+            "Thời gian",
+            "Đối tượng vừa đếm",
+            "+Screws (Ốc)",
+            "+Nuts (Tán)",
+            "Tổng Screws",
+            "Tổng Nuts",
+            "Tổng cộng tất cả"
         ])
+        yield header_buf.getvalue().encode('utf-8')
 
-    csv_data = output.getvalue().encode('utf-8')
+        # Nếu có tệp EVENTS_FILE, đọc theo từng dòng để không chiếm bộ nhớ RAM
+        has_file_events = False
+        if EVENTS_FILE.exists():
+            try:
+                with open(EVENTS_FILE, "r", encoding="utf-8") as f:
+                    for line in f:
+                        line = line.strip()
+                        if not line:
+                            continue
+                        try:
+                            ev = json.loads(line)
+                        except Exception:
+                            continue
+                        has_file_events = True
+                        items = []
+                        if ev.get("delta_s", 0) > 0:
+                            items.append(f"+{ev['delta_s']} Screw(s)")
+                        if ev.get("delta_n", 0) > 0:
+                            items.append(f"+{ev['delta_n']} Nut(s)")
+                        label = ", ".join(items) if items else "Không đổi"
+
+                        row_buf = io.StringIO()
+                        row_writer = csv.writer(row_buf)
+                        row_writer.writerow([
+                            ev.get("id", ""),
+                            ev.get("time", ""),
+                            label,
+                            ev.get("delta_s", 0),
+                            ev.get("delta_n", 0),
+                            ev.get("total_s", 0),
+                            ev.get("total_n", 0),
+                            ev.get("total_all", 0)
+                        ])
+                        yield row_buf.getvalue().encode('utf-8')
+            except Exception as e:
+                print(f"[Xuất CSV] Lỗi streaming {EVENTS_FILE.name}: {e}", flush=True)
+
+        # Nếu không có tệp hoặc tệp rỗng, lấy từ hàng đợi realtime_events trong RAM
+        if not has_file_events:
+            with data_lock:
+                ram_events = sorted(list(realtime_events), key=lambda x: x.get("id", 0))
+            for ev in ram_events:
+                items = []
+                if ev.get("delta_s", 0) > 0:
+                    items.append(f"+{ev['delta_s']} Screw(s)")
+                if ev.get("delta_n", 0) > 0:
+                    items.append(f"+{ev['delta_n']} Nut(s)")
+                label = ", ".join(items) if items else "Không đổi"
+
+                row_buf = io.StringIO()
+                row_writer = csv.writer(row_buf)
+                row_writer.writerow([
+                    ev.get("id", ""),
+                    ev.get("time", ""),
+                    label,
+                    ev.get("delta_s", 0),
+                    ev.get("delta_n", 0),
+                    ev.get("total_s", 0),
+                    ev.get("total_n", 0),
+                    ev.get("total_all", 0)
+                ])
+                yield row_buf.getvalue().encode('utf-8')
+
     filename = f"lich_su_dem_ai_{datetime.datetime.now().strftime('%Y%m%d_%H%M%S')}.csv"
-
     return Response(
-        csv_data,
+        stream_with_context(generate_csv_stream()),
         mimetype="text/csv; charset=utf-8",
         headers={"Content-Disposition": f"attachment; filename={filename}"}
     )
