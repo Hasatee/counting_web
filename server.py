@@ -92,11 +92,13 @@ if _raw_tcp_token is not None and _raw_tcp_token.strip():
 else:
     TCP_STREAM_TOKEN = DEFAULT_TCP_STREAM_TOKEN
 
-if SERVER_BIND_HOST != "127.0.0.1" and TCP_STREAM_TOKEN == DEFAULT_TCP_STREAM_TOKEN:
-    print("!" * 72)
-    print(f"[CẢNH BÁO BẢO MẬT TCP STREAM] Máy chủ đang mở trên LAN ({SERVER_BIND_HOST}) nhưng")
-    print(f"TCP_STREAM_TOKEN đang dùng khóa mặc định công khai ('{DEFAULT_TCP_STREAM_TOKEN}').")
-    print("Để bảo vệ hệ thống trước nguy cơ giả mạo trên cùng mạng LAN:")
+is_tcp_on_lan = TCP_BIND_HOST not in ("127.0.0.1", "localhost")
+if is_tcp_on_lan and TCP_STREAM_TOKEN == DEFAULT_TCP_STREAM_TOKEN:
+    print("\n" + "!" * 72)
+    print(f"[CẢNH BÁO BẢO MẬT TCP STREAM] Kênh TCP đang mở trên mọi giao diện mạng ({TCP_BIND_HOST}:5001)")
+    print(f"nhưng TCP_STREAM_TOKEN đang dùng khóa PSK mặc định công khai ('{DEFAULT_TCP_STREAM_TOKEN}').")
+    print("Bất kỳ ai trên cùng mạng LAN có mã nguồn đều có thể xác thực và giả mạo luồng ESP32!")
+    print("Khuyến nghị thiết lập khóa bảo mật riêng trước khi đưa vào vận hành:")
     print("1. Đặt biến môi trường trên server: export TCP_STREAM_TOKEN=\"<chuoi_bi_mat>\"")
     print("2. Đặt cùng chuỗi đó trong src/wifi_credentials.h: #define TCP_STREAM_TOKEN \"<chuoi_bi_mat>\"")
     print("3. Biên dịch và nạp lại firmware cho ESP32-S3.")
@@ -410,7 +412,8 @@ def check_and_record_event(ts, tn):
         }
         realtime_events.appendleft(event_record)
         append_event_log(event_record)
-        save_server_state()
+        return True
+    return False
 
 # ------ GIAO DIỆN WEB DASHBOARD HIỆN ĐẠI & LỊCH SỬ THỜI GIAN THỰC -------
 INDEX_HTML = """
@@ -1400,7 +1403,6 @@ def stream_client_handler(conn, addr):
             if ep >= server_epoch:
                 # ESP32 có epoch >= server_epoch: Đồng bộ server theo ESP32, KHÔNG reset ESP32
                 server_epoch = ep
-                save_server_state()
             else:
                 # ep < server_epoch: Người dùng đã bấm Reset trên Web trong lúc ESP32 offline -> gửi ACK
                 ack_packet = struct.pack("<I", (0x55AA << 16) | (server_epoch & 0xFFFF))
@@ -1469,8 +1471,9 @@ def stream_client_handler(conn, addr):
                 frame_generation += 1
 
                 # Chỉ kiểm tra và ghi sự kiện khi cùng Epoch (tránh ghi nhầm số cũ trước Reset)
+                event_recorded = False
                 if (server_epoch & 0xFFFF) == (ep & 0xFFFF):
-                    check_and_record_event(ts, tn)
+                    event_recorded = check_and_record_event(ts, tn)
 
                 current_data = {
                     "cs": cs,
@@ -1481,6 +1484,9 @@ def stream_client_handler(conn, addr):
                     "ai_time_ms": ai_time_ms,
                     "epoch": server_epoch
                 }
+                # Lưu trạng thái đếm bền vững ngay sau khi đã cập nhật số đếm mới nhất vào current_data
+                if event_recorded:
+                    save_server_state()
                 frame_cond.notify_all()
 
             rx_count += 1
@@ -1687,8 +1693,8 @@ def reset():
     with frame_cond:
         record_current_session_to_history()
         server_epoch += 1
+        current_data = {"cs": 0, "cn": 0, "ts": 0, "tn": 0, "fps": current_data.get("fps", 0.0), "ai_time_ms": 0, "epoch": server_epoch}
         save_server_state()
-        current_data = {"cs": 0, "cn": 0, "ts": 0, "tn": 0, "fps": current_data.get("fps", 0.0), "ai_time_ms": 0}
         resp_epoch = server_epoch
         frame_cond.notify_all()
 

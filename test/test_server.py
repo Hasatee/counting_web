@@ -147,6 +147,14 @@ class TestServerEndpoints(unittest.TestCase):
         self.assertEqual(sessions[0]["total_items"], 23)
         self.assertEqual(status_data["latest_session_id"], 1)
 
+        # Kiểm tra file server_state.json được lưu chính xác bộ đếm 0 sau khi reset
+        self.assertTrue(self.temp_state_file.exists())
+        with open(self.temp_state_file, "r", encoding="utf-8") as f:
+            state = json.load(f)
+        self.assertEqual(state["last_active_counts"]["ts"], 0)
+        self.assertEqual(state["last_active_counts"]["tn"], 0)
+        self.assertEqual(state["server_epoch"], 1)
+
     def test_clear_history(self):
         # Create an event and a session
         with server.frame_cond:
@@ -616,6 +624,38 @@ class TestServerEndpoints(unittest.TestCase):
         finally:
             server.SERVER_AUTH_TOKEN = orig_web
             server.TCP_STREAM_TOKEN = orig_tcp
+
+    def test_state_file_updated_synchronously_with_event_counts(self):
+        """Khi có sự kiện đếm tăng lên, server_state.json được cập nhật ngay với số đếm mới nhất (không bị trễ số cũ)."""
+        server.current_data = {"cs": 0, "cn": 0, "ts": 10, "tn": 5, "fps": 20.0, "ai_time_ms": 30, "epoch": 0}
+        server.server_epoch = 0
+        server.save_server_state()
+
+        srv_sock, client_sock = socket.socketpair()
+        try:
+            # Gửi frame với số đếm tăng từ 10 lên 11 (ts=11)
+            hdr = struct.pack("<I6H3I", server.MAGIC_V3, 0, 1, 1, 200, 40, server.PROTOCOL_VERSION, 11, 5, 10)
+            def client_run():
+                ch = client_sock.recv(128).decode('utf-8')
+                nonce = ch.strip().split(":")[1]
+                h = hashlib.sha256(f"{nonce}:{server.TCP_STREAM_TOKEN}".encode('utf-8')).hexdigest()
+                client_sock.sendall(f"AUTH:{h}\n".encode('utf-8') + hdr + b"0123456789")
+                client_sock.shutdown(socket.SHUT_WR)
+
+            import threading
+            t = threading.Thread(target=client_run)
+            t.start()
+            server.stream_client_handler(srv_sock, ("192.168.1.115", 61005))
+            t.join()
+
+            # server_state.json phải lưu ngay số đếm mới ts=11
+            self.assertTrue(self.temp_state_file.exists())
+            with open(self.temp_state_file, "r", encoding="utf-8") as f:
+                state = json.load(f)
+            self.assertEqual(state["last_active_counts"]["ts"], 11, "State file phải lưu số đếm mới 11, không được lưu số cũ 10!")
+            self.assertEqual(state["last_active_counts"]["tn"], 5)
+        finally:
+            client_sock.close()
 
 
 if __name__ == "__main__":
