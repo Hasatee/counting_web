@@ -154,9 +154,10 @@ Giao diện quản lý hiển thị tại: [http://127.0.0.1:5000/](http://127.0
 | Biến môi trường | Mặc định | Mô tả |
 | :--- | :--- | :--- |
 | `SERVER_BIND_HOST` | `127.0.0.1` | Địa chỉ lắng nghe Web. Đổi thành `0.0.0.0` để cho phép các thiết bị khác trong mạng LAN truy cập. |
-| `TCP_BIND_HOST` | `0.0.0.0` | Địa chỉ lắng nghe kênh TCP stream từ ESP32. |
+| `TCP_BIND_HOST` | Kế thừa `SERVER_BIND_HOST` (`127.0.0.1`) | Địa chỉ lắng nghe kênh TCP stream từ ESP32. Mặc định chỉ nhận nội bộ loopback `127.0.0.1` để ngăn chặn lộ luồng ra LAN. Đổi thành `0.0.0.0` để nhận luồng từ ESP32 trong mạng LAN. |
 | `SERVER_AUTH_TOKEN`| Tự động sinh khi mở LAN | Khóa bảo mật API Web. Khi chạy nội bộ `127.0.0.1`, xác thực mở để thuận tiện phát triển. Khi mở ra mạng LAN (`0.0.0.0`), nếu không đặt biến này hoặc đặt rỗng, hệ thống sẽ tự động tạo một khóa bí mật ngẫu nhiên bảo mật cao và in ra console. |
-| `TCP_STREAM_TOKEN` | Khóa PSK tích hợp sẵn | Khóa bí mật xác thực thiết bị ESP32 (độc lập hoàn toàn với `SERVER_AUTH_TOKEN`). Mặc định dùng khóa pre-shared đồng bộ với firmware; có thể cấu hình khóa riêng biệt bằng cách đặt biến môi trường trên server và khai báo `#define TCP_STREAM_TOKEN` trong `src/wifi_credentials.h`. |
+| `TCP_STREAM_TOKEN` | Khóa PSK tích hợp sẵn (chỉ trên local) | Khóa bí mật xác thực thiết bị ESP32 (độc lập hoàn toàn với `SERVER_AUTH_TOKEN`). Khi mở cổng TCP ra mạng LAN (`0.0.0.0`), máy chủ **từ chối khóa mặc định công khai** và tự động sinh khóa ngẫu nhiên (trừ khi bật `ALLOW_INSECURE_DEFAULT_PSK=1`). Có thể cấu hình khóa riêng biệt bằng cách đặt biến môi trường và khai báo `#define TCP_STREAM_TOKEN` trong `src/wifi_credentials.h`. |
+| `ALLOW_INSECURE_DEFAULT_PSK` | `0` | Cho phép sử dụng khóa mặc định công khai khi mở TCP ra mạng LAN (chỉ khuyến nghị cho phòng lab thử nghiệm kín). Mặc định là `0` để bảo vệ an toàn hệ thống. |
 
 > **Hướng dẫn cấu hình bảo mật hoàn chỉnh khi mở ra mạng LAN:**
 > Khi mở máy chủ ra mạng LAN (`SERVER_BIND_HOST=0.0.0.0`), hãy thiết lập độc lập cả token Web lẫn token thiết bị:

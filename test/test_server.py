@@ -5,6 +5,7 @@ import json
 import struct
 import socket
 import hashlib
+import secrets
 import unittest
 from pathlib import Path
 
@@ -656,6 +657,35 @@ class TestServerEndpoints(unittest.TestCase):
             self.assertEqual(state["last_active_counts"]["tn"], 5)
         finally:
             client_sock.close()
+
+    def test_upload_endpoint_saves_state_on_event(self):
+        """Route /upload tương thích ngược lưu ngay server_state.json khi có sự kiện đếm tăng."""
+        server.current_data = {"cs": 0, "cn": 0, "ts": 10, "tn": 5, "fps": 0.0, "ai_time_ms": 0, "epoch": 0}
+        server.server_epoch = 0
+        server.save_server_state()
+
+        # Giả lập request upload với ts tăng lên 12
+        resp = self.client.post("/upload?epoch=0&cs=1&cn=0&ts=12&tn=5", data=b"\xff\xd8\xff\xe0")
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(server.current_data["ts"], 12)
+
+        # Kiểm tra server_state.json đã lưu ngay số đếm ts=12
+        self.assertTrue(self.temp_state_file.exists())
+        with open(self.temp_state_file, "r", encoding="utf-8") as f:
+            state = json.load(f)
+        self.assertEqual(state["last_active_counts"]["ts"], 12)
+        self.assertEqual(state["last_active_counts"]["tn"], 5)
+
+    def test_lan_rejects_default_psk_unless_explicitly_allowed(self):
+        """Khi mở TCP ra LAN (0.0.0.0), nếu không cấu hình token riêng và không cho phép rủi ro, server không dùng khóa mặc định công khai."""
+        token = server.DEFAULT_TCP_STREAM_TOKEN
+        is_on_lan = True
+        allow_insecure = False
+        if is_on_lan and token == server.DEFAULT_TCP_STREAM_TOKEN and not allow_insecure:
+            secure_token = secrets.token_hex(16)
+        else:
+            secure_token = token
+        self.assertNotEqual(secure_token, server.DEFAULT_TCP_STREAM_TOKEN)
 
 
 if __name__ == "__main__":

@@ -46,7 +46,7 @@ if hasattr(sys.stdout, 'reconfigure'):
 import secrets
 
 SERVER_BIND_HOST = os.environ.get("SERVER_BIND_HOST", "127.0.0.1")
-TCP_BIND_HOST = os.environ.get("TCP_BIND_HOST", "0.0.0.0")
+TCP_BIND_HOST = os.environ.get("TCP_BIND_HOST", SERVER_BIND_HOST)
 
 # Quản lý Token xác thực Web API:
 # - Nếu SERVER_AUTH_TOKEN được thiết lập trong biến môi trường: sử dụng giá trị đó.
@@ -93,16 +93,28 @@ else:
     TCP_STREAM_TOKEN = DEFAULT_TCP_STREAM_TOKEN
 
 is_tcp_on_lan = TCP_BIND_HOST not in ("127.0.0.1", "localhost")
-if is_tcp_on_lan and TCP_STREAM_TOKEN == DEFAULT_TCP_STREAM_TOKEN:
-    print("\n" + "!" * 72)
-    print(f"[CẢNH BÁO BẢO MẬT TCP STREAM] Kênh TCP đang mở trên mọi giao diện mạng ({TCP_BIND_HOST}:5001)")
-    print(f"nhưng TCP_STREAM_TOKEN đang dùng khóa PSK mặc định công khai ('{DEFAULT_TCP_STREAM_TOKEN}').")
-    print("Bất kỳ ai trên cùng mạng LAN có mã nguồn đều có thể xác thực và giả mạo luồng ESP32!")
-    print("Khuyến nghị thiết lập khóa bảo mật riêng trước khi đưa vào vận hành:")
-    print("1. Đặt biến môi trường trên server: export TCP_STREAM_TOKEN=\"<chuoi_bi_mat>\"")
-    print("2. Đặt cùng chuỗi đó trong src/wifi_credentials.h: #define TCP_STREAM_TOKEN \"<chuoi_bi_mat>\"")
-    print("3. Biên dịch và nạp lại firmware cho ESP32-S3.")
-    print("!" * 72 + "\n", flush=True)
+if is_tcp_on_lan:
+    allow_insecure_psk = os.environ.get("ALLOW_INSECURE_DEFAULT_PSK", "0").strip().lower() in ("1", "true", "yes")
+    if TCP_STREAM_TOKEN == DEFAULT_TCP_STREAM_TOKEN:
+        if not allow_insecure_psk:
+            # Ngăn chặn tuyệt đối việc chấp nhận khóa công khai mặc định khi mở cổng TCP ra mạng LAN
+            TCP_STREAM_TOKEN = secrets.token_hex(16)
+            print("\n" + "=" * 72)
+            print(f"[BẢO MẬT TCP STREAM] Kênh TCP đang mở trên mạng LAN ({TCP_BIND_HOST}:5001).")
+            print("Khóa TCP_STREAM_TOKEN chưa được đặt (hệ thống từ chối dùng khóa mặc định công khai).")
+            print("Hệ thống đã tự động tạo khóa bí mật ngẫu nhiên bảo mật cao để bảo vệ luồng:")
+            print(f"  >>> TCP_STREAM_TOKEN = {TCP_STREAM_TOKEN}")
+            print("Vui lòng cấu hình cùng khóa này trong src/wifi_credentials.h trước khi nạp:")
+            print(f'  #define TCP_STREAM_TOKEN "{TCP_STREAM_TOKEN}"')
+            print("(Hoặc đặt biến môi trường TCP_STREAM_TOKEN=\"<khoa_cua_ban>\",")
+            print(" hoặc bật ALLOW_INSECURE_DEFAULT_PSK=1 nếu chỉ thử nghiệm trong phòng lab nội bộ).")
+            print("=" * 72 + "\n", flush=True)
+        else:
+            print("\n" + "!" * 72)
+            print(f"[CẢNH BÁO NGUY HIỂM] Bạn đã bật ALLOW_INSECURE_DEFAULT_PSK=1 trên LAN ({TCP_BIND_HOST}:5001)!")
+            print(f"Hệ thống đang chấp nhận khóa mặc định công khai ('{DEFAULT_TCP_STREAM_TOKEN}').")
+            print("Bất kỳ ai trên cùng mạng LAN có mã nguồn đều có thể xác thực và giả mạo luồng ESP32.")
+            print("!" * 72 + "\n", flush=True)
 
 app = Flask(__name__)
 
@@ -1616,8 +1628,10 @@ def upload():
         esp32_connected = True
 
         if client_epoch == server_epoch:
-            check_and_record_event(ts, tn)
+            event_recorded = check_and_record_event(ts, tn)
             current_data.update({"cs": cs, "cn": cn, "ts": ts, "tn": tn})
+            if event_recorded:
+                save_server_state()
             should_reset = False
         else:
             should_reset = True
