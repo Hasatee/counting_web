@@ -687,6 +687,21 @@ class TestServerEndpoints(unittest.TestCase):
             secure_token = token
         self.assertNotEqual(secure_token, server.DEFAULT_TCP_STREAM_TOKEN)
 
+    def test_auto_generated_tcp_token_persists_across_restart(self):
+        """Khóa TCP tự sinh trên mạng LAN được lưu vào server_state.json và tái sử dụng khi restart."""
+        server.auto_generated_tcp_token = "9f8e7d6c5b4a3210"
+        server.save_server_state()
+
+        self.assertTrue(self.temp_state_file.exists())
+        with open(self.temp_state_file, "r", encoding="utf-8") as f:
+            state = json.load(f)
+        self.assertEqual(state.get("auto_generated_tcp_token"), "9f8e7d6c5b4a3210")
+
+        # Giả lập restart: xóa bộ nhớ RAM và nạp lại
+        server.auto_generated_tcp_token = ""
+        server.load_server_state()
+        self.assertEqual(server.auto_generated_tcp_token, "9f8e7d6c5b4a3210")
+
 
 if __name__ == "__main__":
     unittest.main()

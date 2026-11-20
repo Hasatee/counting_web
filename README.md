@@ -161,19 +161,38 @@ Giao diện quản lý hiển thị tại: [http://127.0.0.1:5000/](http://127.0
 | `ALLOW_INSECURE_DEFAULT_PSK` | `0` | Cho phép sử dụng khóa mặc định công khai khi mở TCP ra mạng LAN (chỉ khuyến nghị cho phòng lab thử nghiệm kín). Mặc định là `0` để bảo vệ an toàn hệ thống. |
 
 > **Hướng dẫn cấu hình bảo mật hoàn chỉnh khi mở ra mạng LAN:**
-> Khi mở máy chủ ra mạng LAN (`SERVER_BIND_HOST=0.0.0.0`), hãy thiết lập độc lập cả token Web lẫn token thiết bị:
-> ```bash
-> set SERVER_BIND_HOST=0.0.0.0
-> set SERVER_AUTH_TOKEN=MatKhauWebCuaBan_123
-> set TCP_STREAM_TOKEN=KhoaThietBiBiMat_456
-> python server.py
-> ```
+> Khi mở máy chủ ra mạng LAN (`SERVER_BIND_HOST=0.0.0.0`), hãy thiết lập độc lập cả token Web lẫn token thiết bị.
+> 
+> - **Trên Windows Command Prompt (CMD):**
+>   ```cmd
+>   set SERVER_BIND_HOST=0.0.0.0
+>   set SERVER_AUTH_TOKEN=MatKhauWebCuaBan_123
+>   set TCP_STREAM_TOKEN=KhoaThietBiBiMat_456
+>   python server.py
+>   ```
+> - **Trên Windows PowerShell:**
+>   ```powershell
+>   $env:SERVER_BIND_HOST="0.0.0.0"
+>   $env:SERVER_AUTH_TOKEN="MatKhauWebCuaBan_123"
+>   $env:TCP_STREAM_TOKEN="KhoaThietBiBiMat_456"
+>   python server.py
+>   ```
+> - **Trên Linux / macOS (Bash):**
+>   ```bash
+>   export SERVER_BIND_HOST="0.0.0.0"
+>   export SERVER_AUTH_TOKEN="MatKhauWebCuaBan_123"
+>   export TCP_STREAM_TOKEN="KhoaThietBiBiMat_456"
+>   python server.py
+>   ```
+> 
 > 1. **Bảo vệ Web & API:** Truy cập Web UI và các API nhạy cảm (`/reset`, `/clear_history`, `/upload`, `/snapshot`, `/video_feed`, `/status`) bằng Header `X-Auth-Token: MatKhauWebCuaBan_123` hoặc tham số `?token=MatKhauWebCuaBan_123`.
 > 2. **Bảo vệ Thiết bị ESP32:** Mở tệp `src/wifi_credentials.h` và thêm dòng cấu hình trùng khớp:
 >    ```c
 >    #define TCP_STREAM_TOKEN "KhoaThietBiBiMat_456"
 >    ```
 >    Sau đó tiến hành biên dịch và nạp firmware cho ESP32. Cơ chế này đảm bảo Web token không làm ảnh hưởng đến kết nối của ESP32, đồng thời loại bỏ rủi ro lộ khóa mặc định trên mạng LAN.
+> 
+> *(Lưu ý: Nếu không tự đặt `TCP_STREAM_TOKEN`, server sẽ tự sinh một khóa ngẫu nhiên và lưu bền vững vào `server_state.json`. Khóa này sẽ được bảo toàn qua các lần restart server, giúp ESP32 duy trì kết nối ổn định mà không cần nạp lại firmware).*
 
 ---
 

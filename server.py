@@ -45,6 +45,22 @@ if hasattr(sys.stdout, 'reconfigure'):
 # Có thể đổi thành 0.0.0.0 bằng biến môi trường SERVER_BIND_HOST khi cần chia sẻ trong LAN.
 import secrets
 
+SESSION_FILE = Path(__file__).resolve().parent / "session_history.json"
+EVENTS_FILE = Path(__file__).resolve().parent / "detection_events.jsonl"
+STATE_FILE = Path(__file__).resolve().parent / "server_state.json"
+
+# Nạp trước thông tin token tự sinh từ file trạng thái để bảo toàn qua các lần restart máy chủ
+_saved_state = {}
+if STATE_FILE.exists():
+    try:
+        with open(STATE_FILE, "r", encoding="utf-8") as _sf:
+            _saved_state = json.load(_sf)
+    except Exception:
+        _saved_state = {}
+
+auto_generated_tcp_token = _saved_state.get("auto_generated_tcp_token", "").strip()
+auto_generated_web_token = _saved_state.get("auto_generated_web_token", "").strip()
+
 SERVER_BIND_HOST = os.environ.get("SERVER_BIND_HOST", "127.0.0.1")
 TCP_BIND_HOST = os.environ.get("TCP_BIND_HOST", SERVER_BIND_HOST)
 
@@ -52,21 +68,31 @@ TCP_BIND_HOST = os.environ.get("TCP_BIND_HOST", SERVER_BIND_HOST)
 # - Nếu SERVER_AUTH_TOKEN được thiết lập trong biến môi trường: sử dụng giá trị đó.
 # - Nếu chạy trên 127.0.0.1 (local) và không đặt token: mở chế độ dev nội bộ (không bắt buộc token).
 # - Nếu mở ra mạng ngoài (SERVER_BIND_HOST != "127.0.0.1"): Tuyệt đối không cho phép token rỗng
-#   vô hiệu hóa xác thực (trừ khi bật tường minh ALLOW_INSECURE_NO_AUTH=1). Tự động tạo token ngẫu nhiên nếu thiếu.
+#   vô hiệu hóa xác thực (trừ khi bật tường minh ALLOW_INSECURE_NO_AUTH=1). Tự động tạo hoặc nạp lại token ngẫu nhiên.
 _raw_token = os.environ.get("SERVER_AUTH_TOKEN")
 parsed_token = _raw_token.strip() if _raw_token is not None else ""
 
 if SERVER_BIND_HOST != "127.0.0.1":
     allow_insecure = os.environ.get("ALLOW_INSECURE_NO_AUTH", "0").strip().lower() in ("1", "true", "yes")
     if not parsed_token and not allow_insecure:
-        SERVER_AUTH_TOKEN = secrets.token_hex(16)
-        print("\n" + "=" * 72)
-        print(f"[BẢO MẬT LAN] Máy chủ đang lắng nghe trên mạng LAN ({SERVER_BIND_HOST}).")
-        print("Biến môi trường SERVER_AUTH_TOKEN chưa được đặt hoặc bị rỗng!")
-        print(f"Hệ thống đã tự động tạo khóa bảo mật ngẫu nhiên để bảo vệ API:")
-        print(f"  >>> SERVER_AUTH_TOKEN = {SERVER_AUTH_TOKEN}")
-        print("Vui lòng truyền token này qua header 'X-Auth-Token' hoặc tham số '?token=' khi gọi API.")
-        print("=" * 72 + "\n", flush=True)
+        if auto_generated_web_token:
+            SERVER_AUTH_TOKEN = auto_generated_web_token
+            print("\n" + "=" * 72)
+            print(f"[BẢO MẬT LAN] Máy chủ đang lắng nghe trên mạng LAN ({SERVER_BIND_HOST}).")
+            print("Tái sử dụng khóa bảo mật Web API đã lưu từ phiên trước:")
+            print(f"  >>> SERVER_AUTH_TOKEN = {SERVER_AUTH_TOKEN}")
+            print("Vui lòng truyền token này qua header 'X-Auth-Token' hoặc tham số '?token=' khi gọi API.")
+            print("=" * 72 + "\n", flush=True)
+        else:
+            SERVER_AUTH_TOKEN = secrets.token_hex(16)
+            auto_generated_web_token = SERVER_AUTH_TOKEN
+            print("\n" + "=" * 72)
+            print(f"[BẢO MẬT LAN] Máy chủ đang lắng nghe trên mạng LAN ({SERVER_BIND_HOST}).")
+            print("Biến môi trường SERVER_AUTH_TOKEN chưa được đặt hoặc bị rỗng!")
+            print(f"Hệ thống đã tự động tạo khóa bảo mật ngẫu nhiên để bảo vệ API:")
+            print(f"  >>> SERVER_AUTH_TOKEN = {SERVER_AUTH_TOKEN}")
+            print("Vui lòng truyền token này qua header 'X-Auth-Token' hoặc tham số '?token=' khi gọi API.")
+            print("=" * 72 + "\n", flush=True)
     elif allow_insecure and not parsed_token:
         SERVER_AUTH_TOKEN = ""
         print("\n" + "!" * 72)
@@ -98,17 +124,27 @@ if is_tcp_on_lan:
     if TCP_STREAM_TOKEN == DEFAULT_TCP_STREAM_TOKEN:
         if not allow_insecure_psk:
             # Ngăn chặn tuyệt đối việc chấp nhận khóa công khai mặc định khi mở cổng TCP ra mạng LAN
-            TCP_STREAM_TOKEN = secrets.token_hex(16)
-            print("\n" + "=" * 72)
-            print(f"[BẢO MẬT TCP STREAM] Kênh TCP đang mở trên mạng LAN ({TCP_BIND_HOST}:5001).")
-            print("Khóa TCP_STREAM_TOKEN chưa được đặt (hệ thống từ chối dùng khóa mặc định công khai).")
-            print("Hệ thống đã tự động tạo khóa bí mật ngẫu nhiên bảo mật cao để bảo vệ luồng:")
-            print(f"  >>> TCP_STREAM_TOKEN = {TCP_STREAM_TOKEN}")
-            print("Vui lòng cấu hình cùng khóa này trong src/wifi_credentials.h trước khi nạp:")
-            print(f'  #define TCP_STREAM_TOKEN "{TCP_STREAM_TOKEN}"')
-            print("(Hoặc đặt biến môi trường TCP_STREAM_TOKEN=\"<khoa_cua_ban>\",")
-            print(" hoặc bật ALLOW_INSECURE_DEFAULT_PSK=1 nếu chỉ thử nghiệm trong phòng lab nội bộ).")
-            print("=" * 72 + "\n", flush=True)
+            if auto_generated_tcp_token:
+                TCP_STREAM_TOKEN = auto_generated_tcp_token
+                print("\n" + "=" * 72)
+                print(f"[BẢO MẬT TCP STREAM] Kênh TCP đang mở trên mạng LAN ({TCP_BIND_HOST}:5001).")
+                print("Tái sử dụng khóa bảo mật TCP đã lưu từ phiên trước:")
+                print(f"  >>> TCP_STREAM_TOKEN = {TCP_STREAM_TOKEN}")
+                print("Đảm bảo giá trị này khớp với TCP_STREAM_TOKEN trong src/wifi_credentials.h trên ESP32.")
+                print("=" * 72 + "\n", flush=True)
+            else:
+                TCP_STREAM_TOKEN = secrets.token_hex(16)
+                auto_generated_tcp_token = TCP_STREAM_TOKEN
+                print("\n" + "=" * 72)
+                print(f"[BẢO MẬT TCP STREAM] Kênh TCP đang mở trên mạng LAN ({TCP_BIND_HOST}:5001).")
+                print("Khóa TCP_STREAM_TOKEN chưa được đặt (hệ thống từ chối dùng khóa mặc định công khai).")
+                print("Hệ thống đã tự động tạo khóa bí mật ngẫu nhiên bảo mật cao để bảo vệ luồng:")
+                print(f"  >>> TCP_STREAM_TOKEN = {TCP_STREAM_TOKEN}")
+                print("Vui lòng cấu hình cùng khóa này trong src/wifi_credentials.h trước khi nạp:")
+                print(f'  #define TCP_STREAM_TOKEN "{TCP_STREAM_TOKEN}"')
+                print("(Hoặc đặt biến môi trường TCP_STREAM_TOKEN=\"<khoa_cua_ban>\",")
+                print(" hoặc bật ALLOW_INSECURE_DEFAULT_PSK=1 nếu chỉ thử nghiệm trong phòng lab nội bộ).")
+                print("=" * 72 + "\n", flush=True)
         else:
             print("\n" + "!" * 72)
             print(f"[CẢNH BÁO NGUY HIỂM] Bạn đã bật ALLOW_INSECURE_DEFAULT_PSK=1 trên LAN ({TCP_BIND_HOST}:5001)!")
@@ -158,12 +194,8 @@ event_id_counter = 0
 session_id_counter = 0
 session_start_dt = datetime.datetime.now()
 
-SESSION_FILE = Path(__file__).resolve().parent / "session_history.json"
-EVENTS_FILE = Path(__file__).resolve().parent / "detection_events.jsonl"
-STATE_FILE = Path(__file__).resolve().parent / "server_state.json"
-
 def save_server_state():
-    """Lưu epoch, event counter và số đếm tích lũy để chống mất trạng thái đếm khi khởi động lại máy chủ."""
+    """Lưu epoch, event counter, số đếm tích lũy và token tự sinh để không bị mất khi khởi động lại máy chủ."""
     try:
         with data_lock:
             state = {
@@ -175,6 +207,10 @@ def save_server_state():
                     "tn": current_data.get("tn", 0)
                 }
             }
+            if auto_generated_tcp_token:
+                state["auto_generated_tcp_token"] = auto_generated_tcp_token
+            if auto_generated_web_token:
+                state["auto_generated_web_token"] = auto_generated_web_token
         with open(STATE_FILE, "w", encoding="utf-8") as f:
             json.dump(state, f, indent=2)
     except Exception as e:
@@ -182,13 +218,17 @@ def save_server_state():
 
 def load_server_state():
     """Nạp trạng thái epoch, event counter và số đếm tích lũy từ tệp JSON."""
-    global server_epoch, event_id_counter, session_start_dt, current_data
+    global server_epoch, event_id_counter, session_start_dt, current_data, auto_generated_tcp_token, auto_generated_web_token
     if STATE_FILE.exists():
         try:
             with open(STATE_FILE, "r", encoding="utf-8") as f:
                 state = json.load(f)
                 server_epoch = state.get("server_epoch", 0)
                 event_id_counter = state.get("event_id_counter", 0)
+                if "auto_generated_tcp_token" in state:
+                    auto_generated_tcp_token = state["auto_generated_tcp_token"]
+                if "auto_generated_web_token" in state:
+                    auto_generated_web_token = state["auto_generated_web_token"]
                 if "session_start_time" in state:
                     try:
                         session_start_dt = datetime.datetime.fromisoformat(state["session_start_time"])
@@ -222,6 +262,10 @@ def load_server_state():
                 event_id_counter = max_id
         except Exception as e:
             print(f"[State] Lỗi kiểm tra ID sự kiện từ {EVENTS_FILE.name}: {e}", flush=True)
+
+# Tự động lưu token vừa sinh lần đầu để bảo toàn qua các lần restart
+if auto_generated_tcp_token or auto_generated_web_token:
+    save_server_state()
 
 def record_current_session_to_history():
     """Ghi nhận phiên đếm hiện tại vào session_history nếu có sản phẩm đã đếm."""
@@ -1730,11 +1774,6 @@ def clear_history():
         if EVENTS_FILE.exists():
             try:
                 EVENTS_FILE.unlink()
-            except Exception:
-                pass
-        if STATE_FILE.exists():
-            try:
-                STATE_FILE.unlink()
             except Exception:
                 pass
     return jsonify({"status": "ok", "message": "Đã xóa toàn bộ lịch sử thành công"}), 200

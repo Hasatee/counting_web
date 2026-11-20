@@ -13,6 +13,6 @@
 // (Tùy chọn) Địa chỉ IP cố định của Server fallback khi router bật AP Isolation chặn UDP Broadcast
 // #define DEFAULT_SERVER_HOST "192.168.1.100"
 
-// (Tùy chọn) Mã Token bí mật xác thực thiết bị truyền luồng TCP Stream với Máy chủ
-// Khớp với biến môi trường TCP_STREAM_TOKEN hoặc SERVER_AUTH_TOKEN trên máy chủ
+// (Tùy chọn) Khóa bí mật Pre-Shared Key (PSK) xác thực luồng TCP Stream với Máy chủ
+// Khớp với biến môi trường TCP_STREAM_TOKEN trên máy chủ (độc lập hoàn toàn với token Web SERVER_AUTH_TOKEN)
 // #define TCP_STREAM_TOKEN "YOUR_TCP_SECRET_TOKEN"
