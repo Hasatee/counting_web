@@ -200,10 +200,16 @@ IPAddress discoverServerIP(uint32_t timeout_ms = 400)
                                 continue;
                             }
 
-                            // 2. Chống giả mạo server: Xác minh chữ ký SHA-256(server_ip:token)
+                            // 2. Chống giả mạo server: Bắt buộc xác minh chữ ký SHA-256(server_ip:token)
 #ifdef TCP_STREAM_TOKEN
-                            if (strlen(TCP_STREAM_TOKEN) > 0 && sigStr.length() >= 16)
+                            if (strlen(TCP_STREAM_TOKEN) > 0)
                             {
+                                if (sigStr.length() < 16)
+                                {
+                                    Serial.println("[UDP Discovery] Từ chối Server: Phản hồi thiếu chữ ký xác thực!");
+                                    continue;
+                                }
+
                                 char expected_sig[65];
                                 char combined[128];
                                 snprintf(combined, sizeof(combined), "%s:%s", ipStr.c_str(), TCP_STREAM_TOKEN);
@@ -1250,11 +1256,13 @@ void tcp_stream_task(void *pvParameters)
                                 }
                                 else
                                 {
-                                    // Fallback: Gửi token trực tiếp nếu máy chủ cũ không hỗ trợ challenge
-                                    char auth_msg[128];
-                                    int auth_len = snprintf(auth_msg, sizeof(auth_msg), "AUTH:%s\n", TCP_STREAM_TOKEN);
-                                    size_t to_send = (auth_len > 0 && auth_len < (int)sizeof(auth_msg)) ? (size_t)auth_len : sizeof(auth_msg) - 1;
-                                    send_all(stream_sock, auth_msg, to_send);
+                                    // Máy chủ không gửi CHALLENGE hợp lệ -> TUYỆT ĐỐI KHÔNG gửi token dạng rõ!
+                                    // Từ chối kết nối và ngắt socket để chống lộ khóa với máy chủ giả mạo trong LAN.
+                                    Serial.println("[TCP Stream] Từ chối Server: Không nhận được CHALLENGE hợp lệ từ máy chủ! Đóng kết nối để bảo vệ khóa bí mật.");
+                                    close(stream_sock);
+                                    stream_sock = -1;
+                                    connect_fail_count++;
+                                    continue;
                                 }
                             }
 #endif

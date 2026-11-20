@@ -110,22 +110,29 @@ struct __attribute__((packed)) StreamPacketHeader {
 - Trường `ts` và `tn` dùng `uint32_t` cho phép đếm vượt 65.535 sản phẩm mà không bị tràn bộ đếm.
 
 ### 4.2. Bảo Vệ Kết Nối & Xác Thực Thử Thách (Challenge-Response Device Authentication)
-- **Cơ chế Thử thách - Phản hồi (Challenge-Response):** Khi kết nối socket mở ra, máy chủ sinh chuỗi ngẫu nhiên `nonce` và gửi `CHALLENGE:<nonce>\n`. ESP32 tính toán mã băm mật mã `SHA-256(nonce + ":" + TCP_STREAM_TOKEN)` và phản hồi `AUTH:<hash>\n`.
-  - Token bí mật **không bao giờ bị truyền dạng văn bản thuần (plaintext)** trên mạng LAN.
-  - Ngăn chặn hoàn toàn việc nghe lén token (eavesdropping) hoặc tấn công phát lại (replay attack) vì mỗi phiên kết nối sử dụng một `nonce` ngẫu nhiên duy nhất.
-- **Pre-Shared Key (PSK) mặc định:** Hệ thống tích hợp sẵn khóa bí mật mặc định mạnh (`ESP32_AI_STREAM_PSK_DEFAULT_2026`) đồng bộ giữa firmware và server, đảm bảo TCP Stream luôn luôn được bảo vệ ngay cả khi chạy mặc định mà không cần cấu hình thủ công.
+- **Cơ chế Thử thách - Phản hồi (Challenge-Response) bắt buộc:** Khi kết nối socket mở ra, máy chủ sinh chuỗi ngẫu nhiên `nonce` và gửi `CHALLENGE:<nonce>\n`. ESP32 tính toán mã băm mật mã `SHA-256(nonce + ":" + TCP_STREAM_TOKEN)` và phản hồi `AUTH:<hash>\n`.
+  - Khóa bí mật **tuyệt đối không bao giờ bị truyền dạng văn bản thuần (plaintext)** trên mạng. Nếu máy chủ không gửi thử thách `CHALLENGE` hợp lệ, ESP32 sẽ lập tức từ chối kết nối và ngắt socket, không để lộ khóa bí mật cho các máy chủ giả mạo.
+  - Phía máy chủ **chỉ chấp nhận chuỗi băm Challenge-Response**, từ chối mọi yêu cầu gửi token dạng rõ trực tiếp.
+  - Ngăn chặn hoàn toàn việc nghe lén khóa (eavesdropping) hoặc tấn công phát lại (replay attack) vì mỗi phiên kết nối sử dụng một `nonce` ngẫu nhiên duy nhất.
+- **Khóa Pre-Shared Key (PSK) & Phân định ranh giới bảo mật:**
+  - Hệ thống tích hợp sẵn khóa PSK mặc định (`ESP32_AI_STREAM_PSK_DEFAULT_2026`) hỗ trợ chạy ngay trong môi trường phòng lab thử nghiệm cục bộ ("zero-config").
+  - **Lưu ý quan trọng cho môi trường LAN công cộng / dùng chung:** Khóa mặc định nằm trong mã nguồn công khai, do đó trong môi trường mạng không tin cậy, người quản trị **bắt buộc** phải cấu hình một khóa bí mật riêng (`TCP_STREAM_TOKEN`) trên server và trong `src/wifi_credentials.h` trước khi triển khai thực tế.
 - **Chống làm đứt luồng camera đang hoạt động:** Kết nối mới buộc phải vượt qua bước xác thực Challenge-Response và kiểm tra tính hợp lệ của Header gói tin (`magic == 0xAA55AA56`, `version == 3`, payload hợp lệ) thì máy chủ mới chuyển quyền `active_stream_conn`. Các gói tin thăm dò, quét cổng LAN sai định dạng hoàn toàn không làm ảnh hưởng hay ngắt quãng kết nối của ESP32.
 - **Giới hạn số kết nối đồng thời (DoS Protection):** Cổng TCP áp dụng Semaphore giới hạn tối đa 8 handler đồng thời và timeout bắt tay rút ngắn xuống 2.5 giây, ngăn chặn cạn kiệt tài nguyên (Thread exhaustion) khi bị quét mạng trên LAN.
 - **Tương thích & Cảnh báo firmware cũ:** Nếu thiết bị chạy firmware cũ (Protocol v2) kết nối vào, máy chủ nhận diện qua magic `0xAA55AA55` và ghi log từ chối rõ ràng yêu cầu cập nhật firmware.
 
 ### 4.3. Cơ chế Đồng Bộ Epoch An Toàn & Bảo Toàn Trạng Thái Đếm
 - Khi người dùng nhấn nút Reset trên giao diện Web (gọi API REST `POST /reset`, hỗ trợ cả `GET /reset` cho tương thích ngược), máy chủ tăng `server_epoch`, lưu phiên đếm vừa hoàn tất vào lịch sử, và gửi gói phản hồi ACK 4 byte: `(0x55AA << 16) | epoch`.
-- **Bảo toàn số đếm khi khởi động lại Server:** Máy chủ lưu `server_epoch`, `event_id_counter` và phiên dang dở vào `server_state.json`. Khi ESP32 kết nối lại với `ep >= server_epoch`, máy chủ tự động đồng bộ theo epoch của ESP32 và **tuyệt đối không gửi lệnh reset**, bảo toàn toàn bộ số lượng đếm đang chạy trên phần cứng.
+- **Bảo toàn số đếm và chống đột biến giả khi khởi động lại Server:**
+  - Máy chủ lưu `server_epoch`, `event_id_counter`, thời gian bắt đầu phiên và số đếm tích lũy hiện hành (`last_active_counts`) vào `server_state.json`.
+  - Khi khởi động lại, máy chủ nạp lại trạng thái tích lũy vào `current_data` và đồng bộ theo epoch của ESP32 (`ep >= server_epoch`), **tuyệt đối không gửi lệnh reset** và **không ghi nhận đột biến giả** đối với số đếm đã tích lũy từ trước.
 - Trên ESP32, bộ đệm tích lũy `reset_rx_buf[4]` tiếp nhận gói ACK qua nhiều lần `recv()` phi phong bế (non-blocking) nếu xảy ra phân mảnh TCP, đảm bảo chỉ thực thi reset khi nhận đủ trọn vẹn 4 bytes. Đồng thời xóa bộ nhớ theo dõi đối tượng tạm dừng (`dormant_tracks`) để chuẩn bị cho phiên đếm mới.
 
 ### 4.4. Tự Động Dò Tìm Máy Chủ Có Chữ Ký Xác Thực (Secure UDP Auto-Discovery)
 - Khi khởi động, ESP32 phát gói UDP Broadcast trên cổng `5002` để tự động lấy địa chỉ IP của máy chủ trong mạng LAN.
-- **Xác thực chữ ký UDP:** Gói phản hồi từ server đi kèm chữ ký xác thực 16 ký tự: `SHA-256(server_ip + ":" + TCP_STREAM_TOKEN)[:16]`. ESP32 kiểm tra chữ ký này và xác minh IP nguồn gửi trùng với IP công bố để ngăn chặn các máy chủ giả mạo (Rogue Discovery Server) trên LAN.
+- **Bắt buộc xác thực chữ ký UDP:** Gói phản hồi từ server bắt buộc phải đi kèm chữ ký xác thực 16 ký tự: `SHA-256(server_ip + ":" + TCP_STREAM_TOKEN)[:16]`. ESP32 kiểm tra nghiêm ngặt:
+  1. IP gửi gói UDP phải trùng khớp với IP công bố bên trong gói tin.
+  2. Chữ ký xác thực phải tồn tại và khớp chính xác với mã băm tính từ `TCP_STREAM_TOKEN`. Mọi phản hồi thiếu chữ ký hoặc sai chữ ký đều bị loại bỏ ngay lập tức.
 - Nếu không có phản hồi UDP (ví dụ Router bật AP Isolation), ESP32 tự động fallback về `DEFAULT_SERVER_HOST` được cấu hình hoặc IP Gateway.
 
 ---
@@ -149,16 +156,22 @@ Giao diện quản lý hiển thị tại: [http://127.0.0.1:5000/](http://127.0
 | `SERVER_BIND_HOST` | `127.0.0.1` | Địa chỉ lắng nghe Web. Đổi thành `0.0.0.0` để cho phép các thiết bị khác trong mạng LAN truy cập. |
 | `TCP_BIND_HOST` | `0.0.0.0` | Địa chỉ lắng nghe kênh TCP stream từ ESP32. |
 | `SERVER_AUTH_TOKEN`| Tự động sinh khi mở LAN | Khóa bảo mật API Web. Khi chạy nội bộ `127.0.0.1`, xác thực mở để thuận tiện phát triển. Khi mở ra mạng LAN (`0.0.0.0`), nếu không đặt biến này hoặc đặt rỗng, hệ thống sẽ tự động tạo một khóa bí mật ngẫu nhiên bảo mật cao và in ra console. |
-| `TCP_STREAM_TOKEN` | Khóa PSK tích hợp sẵn | Khóa bí mật xác thực luồng TCP Stream. Mặc định dùng khóa pre-shared an toàn đồng bộ với ESP32; có thể ghi đè trong `src/wifi_credentials.h` và biến môi trường server. |
+| `TCP_STREAM_TOKEN` | Khóa PSK tích hợp sẵn | Khóa bí mật xác thực thiết bị ESP32 (độc lập hoàn toàn với `SERVER_AUTH_TOKEN`). Mặc định dùng khóa pre-shared đồng bộ với firmware; có thể cấu hình khóa riêng biệt bằng cách đặt biến môi trường trên server và khai báo `#define TCP_STREAM_TOKEN` trong `src/wifi_credentials.h`. |
 
-> **Khuyến nghị bảo mật khi mở ra mạng LAN:**
-> Luôn đặt `SERVER_AUTH_TOKEN` và cấu hình token tương ứng trong `src/wifi_credentials.h`:
+> **Hướng dẫn cấu hình bảo mật hoàn chỉnh khi mở ra mạng LAN:**
+> Khi mở máy chủ ra mạng LAN (`SERVER_BIND_HOST=0.0.0.0`), hãy thiết lập độc lập cả token Web lẫn token thiết bị:
 > ```bash
 > set SERVER_BIND_HOST=0.0.0.0
-> set SERVER_AUTH_TOKEN=MatKhauBaoMatCuaBan_123
+> set SERVER_AUTH_TOKEN=MatKhauWebCuaBan_123
+> set TCP_STREAM_TOKEN=KhoaThietBiBiMat_456
 > python server.py
 > ```
-> Khi đó các API nhạy cảm (`/reset`, `/clear_history`, `/upload`, `/snapshot`, `/video_feed`, `/status`) bắt buộc phải truyền token qua Header `X-Auth-Token: <token>` hoặc tham số `?token=<token>`.
+> 1. **Bảo vệ Web & API:** Truy cập Web UI và các API nhạy cảm (`/reset`, `/clear_history`, `/upload`, `/snapshot`, `/video_feed`, `/status`) bằng Header `X-Auth-Token: MatKhauWebCuaBan_123` hoặc tham số `?token=MatKhauWebCuaBan_123`.
+> 2. **Bảo vệ Thiết bị ESP32:** Mở tệp `src/wifi_credentials.h` và thêm dòng cấu hình trùng khớp:
+>    ```c
+>    #define TCP_STREAM_TOKEN "KhoaThietBiBiMat_456"
+>    ```
+>    Sau đó tiến hành biên dịch và nạp firmware cho ESP32. Cơ chế này đảm bảo Web token không làm ảnh hưởng đến kết nối của ESP32, đồng thời loại bỏ rủi ro lộ khóa mặc định trên mạng LAN.
 
 ---
 

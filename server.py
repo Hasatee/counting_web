@@ -84,15 +84,23 @@ else:
     SERVER_AUTH_TOKEN = parsed_token
 
 # Token xác thực thiết bị cho luồng TCP Stream:
-# Khóa Pre-Shared Key (PSK) mặc định đảm bảo TCP Stream luôn luôn được bảo vệ ngay cả khi chạy mặc định
+# Khóa Pre-Shared Key (PSK) mặc định đảm bảo TCP Stream luôn luôn được bảo vệ ngay cả khi chạy mặc định (zero-config)
 DEFAULT_TCP_STREAM_TOKEN = "ESP32_AI_STREAM_PSK_DEFAULT_2026"
 _raw_tcp_token = os.environ.get("TCP_STREAM_TOKEN")
 if _raw_tcp_token is not None and _raw_tcp_token.strip():
     TCP_STREAM_TOKEN = _raw_tcp_token.strip()
-elif SERVER_AUTH_TOKEN:
-    TCP_STREAM_TOKEN = SERVER_AUTH_TOKEN
 else:
     TCP_STREAM_TOKEN = DEFAULT_TCP_STREAM_TOKEN
+
+if SERVER_BIND_HOST != "127.0.0.1" and TCP_STREAM_TOKEN == DEFAULT_TCP_STREAM_TOKEN:
+    print("!" * 72)
+    print(f"[CẢNH BÁO BẢO MẬT TCP STREAM] Máy chủ đang mở trên LAN ({SERVER_BIND_HOST}) nhưng")
+    print(f"TCP_STREAM_TOKEN đang dùng khóa mặc định công khai ('{DEFAULT_TCP_STREAM_TOKEN}').")
+    print("Để bảo vệ hệ thống trước nguy cơ giả mạo trên cùng mạng LAN:")
+    print("1. Đặt biến môi trường trên server: export TCP_STREAM_TOKEN=\"<chuoi_bi_mat>\"")
+    print("2. Đặt cùng chuỗi đó trong src/wifi_credentials.h: #define TCP_STREAM_TOKEN \"<chuoi_bi_mat>\"")
+    print("3. Biên dịch và nạp lại firmware cho ESP32-S3.")
+    print("!" * 72 + "\n", flush=True)
 
 app = Flask(__name__)
 
@@ -141,12 +149,13 @@ EVENTS_FILE = Path(__file__).resolve().parent / "detection_events.jsonl"
 STATE_FILE = Path(__file__).resolve().parent / "server_state.json"
 
 def save_server_state():
-    """Lưu epoch và event counter để chống mất trạng thái đếm khi khởi động lại máy chủ."""
+    """Lưu epoch, event counter và số đếm tích lũy để chống mất trạng thái đếm khi khởi động lại máy chủ."""
     try:
         with data_lock:
             state = {
                 "server_epoch": server_epoch,
                 "event_id_counter": event_id_counter,
+                "session_start_time": session_start_dt.isoformat(),
                 "last_active_counts": {
                     "ts": current_data.get("ts", 0),
                     "tn": current_data.get("tn", 0)
@@ -158,15 +167,27 @@ def save_server_state():
         print(f"[State] Lỗi lưu {STATE_FILE.name}: {e}", flush=True)
 
 def load_server_state():
-    """Nạp trạng thái epoch và event counter từ tệp JSON."""
-    global server_epoch, event_id_counter
+    """Nạp trạng thái epoch, event counter và số đếm tích lũy từ tệp JSON."""
+    global server_epoch, event_id_counter, session_start_dt, current_data
     if STATE_FILE.exists():
         try:
             with open(STATE_FILE, "r", encoding="utf-8") as f:
                 state = json.load(f)
                 server_epoch = state.get("server_epoch", 0)
                 event_id_counter = state.get("event_id_counter", 0)
-                print(f"[State] Đã nạp trạng thái: epoch={server_epoch}, event_id={event_id_counter}", flush=True)
+                if "session_start_time" in state:
+                    try:
+                        session_start_dt = datetime.datetime.fromisoformat(state["session_start_time"])
+                    except Exception:
+                        pass
+                last_counts = state.get("last_active_counts", {})
+                last_ts = int(last_counts.get("ts", 0))
+                last_tn = int(last_counts.get("tn", 0))
+                with data_lock:
+                    current_data["ts"] = last_ts
+                    current_data["tn"] = last_tn
+                    current_data["epoch"] = server_epoch
+                print(f"[State] Đã nạp trạng thái: epoch={server_epoch}, event_id={event_id_counter}, counts=(ts={last_ts}, tn={last_tn})", flush=True)
         except Exception as e:
             print(f"[State] Lỗi nạp {STATE_FILE.name}: {e}", flush=True)
 
@@ -252,9 +273,8 @@ load_session_history()
 load_server_state()
 
 def _graceful_exit():
-    """Tự động lưu lại phiên đang đếm dở và trạng thái server khi tắt tiến trình."""
+    """Tự động lưu lại trạng thái server khi tắt tiến trình (phiên đếm tiếp tục được bảo toàn qua server_state.json)."""
     try:
-        record_current_session_to_history()
         save_server_state()
     except Exception:
         pass
@@ -390,6 +410,7 @@ def check_and_record_event(ts, tn):
         }
         realtime_events.appendleft(event_record)
         append_event_log(event_record)
+        save_server_state()
 
 # ------ GIAO DIỆN WEB DASHBOARD HIỆN ĐẠI & LỊCH SỬ THỜI GIAN THỰC -------
 INDEX_HTML = """
@@ -1321,12 +1342,11 @@ def stream_client_handler(conn, addr):
         provided = auth_line[5:].strip()
         expected_hash = hashlib.sha256(f"{nonce}:{TCP_STREAM_TOKEN}".encode('utf-8')).hexdigest()
 
-        # Hỗ trợ cả Challenge-Response Hash (bảo mật cao không lộ PSK) lẫn Pre-Shared Token trực tiếp
+        # CHỈ chấp nhận Challenge-Response Hash (tuyệt đối không chấp nhận token bản rõ để bảo vệ bí mật)
         is_hash_valid = secrets.compare_digest(provided.lower(), expected_hash.lower())
-        is_token_valid = secrets.compare_digest(provided, TCP_STREAM_TOKEN)
 
-        if not (is_hash_valid or is_token_valid):
-            print(f"[TCP Stream] Từ chối kết nối từ {addr}: Xác thực TCP thiết bị thất bại (token/hash không hợp lệ)!", flush=True)
+        if not is_hash_valid:
+            print(f"[TCP Stream] Từ chối kết nối từ {addr}: Xác thực TCP thiết bị thất bại (hash phản hồi không hợp lệ)!", flush=True)
             conn.close()
             return
 
@@ -1394,7 +1414,9 @@ def stream_client_handler(conn, addr):
             latest_frame_time = time.time()
             frame_generation += 1
             if (server_epoch & 0xFFFF) == (ep & 0xFFFF):
-                check_and_record_event(ts, tn)
+                # Chỉ kiểm tra sự kiện nếu đã có baseline (tránh đột biến giả khi server khởi động lại mà ESP32 đã có số đếm tích lũy)
+                if current_data.get("ts", 0) > 0 or current_data.get("tn", 0) > 0 or (ts == 0 and tn == 0):
+                    check_and_record_event(ts, tn)
             current_data = {
                 "cs": cs,
                 "cn": cn,
@@ -1404,6 +1426,7 @@ def stream_client_handler(conn, addr):
                 "ai_time_ms": ai_time_ms,
                 "epoch": server_epoch
             }
+            save_server_state()
             frame_cond.notify_all()
 
         rx_count = 1

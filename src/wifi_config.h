@@ -36,6 +36,10 @@
 #endif
 
 // Token xác thực kết nối TCP Stream (chống thiết bị lạ giả mạo stream trong LAN)
+// Khóa Pre-Shared Key (PSK) mặc định đảm bảo hệ thống hoạt động ngay trong mạng thử nghiệm (zero-config).
+// Trong môi trường LAN dùng chung hoặc triển khai thực tế, hãy định nghĩa khóa riêng trong src/wifi_credentials.h:
+//   #define TCP_STREAM_TOKEN "khoa_bi_mat_cua_ban"
+// và cấu hình cùng chuỗi đó cho biến môi trường TCP_STREAM_TOKEN trên server.
 #ifndef TCP_STREAM_TOKEN
 #define TCP_STREAM_TOKEN "ESP32_AI_STREAM_PSK_DEFAULT_2026"
 #endif

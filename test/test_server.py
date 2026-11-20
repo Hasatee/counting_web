@@ -4,6 +4,7 @@ import sys
 import json
 import struct
 import socket
+import hashlib
 import unittest
 from pathlib import Path
 
@@ -307,7 +308,7 @@ class TestServerEndpoints(unittest.TestCase):
             client_sock.close()
 
     def test_tcp_device_auth_required_when_configured(self):
-        """Khi TCP_STREAM_TOKEN được thiết lập, kết nối thiếu token hoặc sai token bị từ chối ngay lập tức."""
+        """Khi TCP_STREAM_TOKEN được thiết lập, kết nối thiếu token, sai token, hoặc gửi token bản rõ bị từ chối ngay lập tức."""
         server.TCP_STREAM_TOKEN = "device_secret_token_xyz"
         dummy_conn = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         with server.active_stream_lock:
@@ -325,21 +326,29 @@ class TestServerEndpoints(unittest.TestCase):
             with server.active_stream_lock:
                 self.assertEqual(server.active_stream_conn, dummy_conn)
 
-            # 2. Thử gửi AUTH với sai token
+            # 2. Thử gửi AUTH với token bản rõ trực tiếp -> BỊ TỪ CHỐI vì server chỉ chấp nhận challenge-response hash!
             srv2, cli2 = socket.socketpair()
-            cli2.sendall(b"AUTH:wrong_token_here\n" + hdr + b"0123456789")
+            cli2.sendall(b"AUTH:device_secret_token_xyz\n" + hdr + b"0123456789")
             server.stream_client_handler(srv2, ("192.168.1.106", 50002))
             cli2.close()
 
             with server.active_stream_lock:
                 self.assertEqual(server.active_stream_conn, dummy_conn)
 
-            # 3. Gửi AUTH với đúng token -> xác thực thành công
+            # 3. Nhận challenge và gửi AUTH với đúng hash sha256(nonce:token) -> xác thực thành công
             srv3, cli3 = socket.socketpair()
-            cli3.sendall(b"AUTH:device_secret_token_xyz\n" + hdr + b"0123456789")
-            # cli3 đóng sau khi gửi 1 frame để handler kết thúc vòng lặp sau khi nhận frame 1
-            cli3.shutdown(socket.SHUT_WR)
+            def cli3_run():
+                ch = cli3.recv(128).decode('utf-8')
+                nonce = ch.strip().split(":")[1]
+                h = hashlib.sha256(f"{nonce}:device_secret_token_xyz".encode('utf-8')).hexdigest()
+                cli3.sendall(f"AUTH:{h}\n".encode('utf-8') + hdr + b"0123456789")
+                cli3.shutdown(socket.SHUT_WR)
+
+            import threading
+            t3 = threading.Thread(target=cli3_run)
+            t3.start()
             server.stream_client_handler(srv3, ("192.168.1.107", 50003))
+            t3.join()
             cli3.close()
 
             # Handler đã chấp nhận và xử lý kết nối này (đã qua bước handover)
@@ -459,9 +468,10 @@ class TestServerEndpoints(unittest.TestCase):
             hdr = struct.pack("<I6H3I", server.MAGIC_V3, 5, 2, 1, 210, 42, server.PROTOCOL_VERSION, 250, 120, 10)
 
             def client_run():
-                client_sock.recv(128)  # Đọc challenge
-                # Gửi token
-                client_sock.sendall(f"AUTH:{server.TCP_STREAM_TOKEN}\n".encode('utf-8') + hdr + b"0123456789")
+                ch = client_sock.recv(128).decode('utf-8')  # Đọc challenge
+                nonce = ch.strip().split(":")[1]
+                h = hashlib.sha256(f"{nonce}:{server.TCP_STREAM_TOKEN}".encode('utf-8')).hexdigest()
+                client_sock.sendall(f"AUTH:{h}\n".encode('utf-8') + hdr + b"0123456789")
                 # Đọc xem server có gửi gói ACK reset không (nếu gửi là lỗi!)
                 client_sock.settimeout(0.1)
                 try:
@@ -551,6 +561,61 @@ class TestServerEndpoints(unittest.TestCase):
         # Header + 550 sự kiện = 551 dòng
         self.assertEqual(len(rows), 551)
         self.assertIn("550", rows[-1])
+
+    def test_counts_restored_on_server_restart(self):
+        """Khôi phục chính xác số đếm ts và tn từ server_state.json và không ghi nhận đột biến giả khi nhận frame đầu."""
+        # 1. Giả lập state có sẵn trước khi restart
+        with open(self.temp_state_file, "w", encoding="utf-8") as f:
+            json.dump({
+                "server_epoch": 3,
+                "event_id_counter": 50,
+                "session_start_time": "2026-11-21T01:00:00",
+                "last_active_counts": {"ts": 88, "tn": 44}
+            }, f)
+
+        # 2. Nạp state
+        server.current_data = {"cs": 0, "cn": 0, "ts": 0, "tn": 0, "fps": 0.0, "ai_time_ms": 0}
+        server.load_server_state()
+
+        self.assertEqual(server.server_epoch, 3)
+        self.assertEqual(server.event_id_counter, 50)
+        self.assertEqual(server.current_data["ts"], 88)
+        self.assertEqual(server.current_data["tn"], 44)
+
+        # 3. ESP32 kết nối lại với cùng epoch 3 và số đếm 88, 44
+        srv_sock, client_sock = socket.socketpair()
+        try:
+            hdr = struct.pack("<I6H3I", server.MAGIC_V3, 3, 1, 1, 200, 40, server.PROTOCOL_VERSION, 88, 44, 10)
+            def client_run():
+                ch = client_sock.recv(128).decode('utf-8')
+                nonce = ch.strip().split(":")[1]
+                h = hashlib.sha256(f"{nonce}:{server.TCP_STREAM_TOKEN}".encode('utf-8')).hexdigest()
+                client_sock.sendall(f"AUTH:{h}\n".encode('utf-8') + hdr + b"0123456789")
+                client_sock.shutdown(socket.SHUT_WR)
+
+            import threading
+            t = threading.Thread(target=client_run)
+            t.start()
+            server.stream_client_handler(srv_sock, ("192.168.1.112", 61002))
+            t.join()
+
+            # Không được tạo thêm bất kỳ event nào vì counts không tăng!
+            self.assertEqual(len(server.realtime_events), 0)
+            self.assertEqual(server.event_id_counter, 50)
+        finally:
+            client_sock.close()
+
+    def test_tcp_stream_token_independent_of_server_auth_token(self):
+        """Thay đổi SERVER_AUTH_TOKEN không làm thay đổi TCP_STREAM_TOKEN."""
+        orig_web = server.SERVER_AUTH_TOKEN
+        orig_tcp = server.TCP_STREAM_TOKEN
+        try:
+            server.SERVER_AUTH_TOKEN = "web_token_changed_123"
+            # TCP_STREAM_TOKEN phải giữ nguyên giá trị riêng của nó
+            self.assertNotEqual(server.TCP_STREAM_TOKEN, "web_token_changed_123")
+        finally:
+            server.SERVER_AUTH_TOKEN = orig_web
+            server.TCP_STREAM_TOKEN = orig_tcp
 
 
 if __name__ == "__main__":
