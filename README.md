@@ -1,0 +1,184 @@
+# Hệ Thống Nhận Diện & Đếm Ốc Tán Thông Minh (ESP32-S3 TinyML FOMO + Flask Dashboard)
+
+Dự án đồ án tốt nghiệp: Hệ thống thị giác máy tính biên (Edge AI) thời gian thực sử dụng vi điều khiển **ESP32-S3** kết hợp mô hình học sâu **FOMO (Fast Objects, More Objects)** từ Edge Impulse để phát hiện, phân loại và đếm tự động hai loại linh kiện: **Ốc vít (Screws)** và **Đai ốc/Tán (Nuts)**. 
+
+Dữ liệu hình ảnh và số lượng đếm được truyền không dây qua giao thức TCP tốc độ cao (20–30 FPS) về máy chủ trung tâm hiển thị qua giao diện Web Dashboard (Flask).
+
+---
+
+## 1. Yêu Cầu Phần Cứng & Sơ Đồ Đấu Nối
+
+- **Vi điều khiển:** ESP32-S3-DevKitC-1 hoặc các module ESP32-S3 có **Octal SPI PSRAM** (ví dụ N8R8 hoặc N16R8: Flash 8MB/16MB, OPI PSRAM 8MB).
+  > **Lưu ý quan trọng:** Mô hình FOMO Edge Impulse yêu cầu Tensor Arena khoảng **655.360 bytes** và các bộ đệm ảnh RGB565 / JPEG. Phần cứng **bắt buộc phải có PSRAM** (tối thiểu 2MB, khuyến nghị 8MB OPI PSRAM). Firmware đã tích hợp sẵn cơ chế kiểm tra dung lượng PSRAM lúc khởi động và sẽ dừng an toàn nếu không tìm thấy PSRAM.
+- **Cảm biến hình ảnh:** Camera **OV2640** (cấu hình 96×96 RGB565, upsample nội suy trực tiếp sang 128×128 int8 cho mô hình FOMO).
+- **Màn hình hiển thị tại chỗ:** LCD I2C 1602 hoặc 2004 (giao tiếp qua I2C, địa chỉ mặc định `0x27`).
+- **Cơ chế Reset:** 
+  1. *Reset mềm từ xa:* Nhấn nút **"Reset Bộ Đếm"** trên Web Dashboard hoặc gửi yêu cầu tới API `/reset`. Máy chủ gửi gói ACK đồng bộ epoch để ESP32 xóa bộ đếm tức thời.
+  2. *Reset cứng vi điều khiển:* Nhấn nút **EN** (Reset) tích hợp sẵn trên board ESP32-S3.
+
+### Sơ đồ đấu chân ngoại vi (ESP32-S3 WROOM-1 / DevKitC-1):
+
+#### 1. Màn hình LCD I2C 1602 / 2004:
+| Chân LCD I2C | Chân ESP32-S3 | Ghi chú |
+| :--- | :--- | :--- |
+| **SDA** | **GPIO 14** | Đường truyền dữ liệu I2C |
+| **SCL** | **GPIO 21** | Đường xung nhịp I2C (Không nối LED vào chân này) |
+| **VCC** | **5V (VIN)** | Nguồn cấp màn hình LCD |
+| **GND** | **GND** | Nối đất chung |
+
+#### 2. Cảm biến Camera OV2640:
+| Tín hiệu Camera | Chân ESP32-S3 | Tín hiệu Camera | Chân ESP32-S3 |
+| :--- | :--- | :--- | :--- |
+| **D0 (Y2)** | GPIO 11 | **D1 (Y3)** | GPIO 9 |
+| **D2 (Y4)** | GPIO 8 | **D3 (Y5)** | GPIO 10 |
+| **D4 (Y6)** | GPIO 12 | **D5 (Y7)** | GPIO 18 |
+| **D6 (Y8)** | GPIO 17 | **D7 (Y9)** | GPIO 16 |
+| **XCLK** | GPIO 15 | **PCLK** | GPIO 13 |
+| **VSYNC** | GPIO 6 | **HREF** | GPIO 7 |
+| **SIOD (SDA)**| GPIO 4 | **SIOC (SCL)**| GPIO 5 |
+| **RESET** | -1 (Không dùng) | **PWDN** | -1 (Không dùng) |
+
+---
+
+## 2. Cài Đặt Môi Trường & Thư Viện
+
+### 2.1. Cài đặt Python Backend
+Yêu cầu Python 3.8 trở lên. Cài đặt các thư viện phụ thuộc bằng lệnh:
+```bash
+pip install -r requirements.txt
+```
+Danh sách phụ thuộc trong `requirements.txt`:
+- `Flask>=3.0.0,<4.0.0`: Web server và REST API điều khiển.
+- `Pillow>=10.0.0,<12.0.0`: Xử lý ảnh và tạo placeholder frame khi mất kết nối.
+
+### 2.2. Biên dịch & Nạp Firmware ESP32-S3
+Dự án được xây dựng bằng [PlatformIO](https://platformio.org/) với phiên bản nền tảng và thư viện được ghim cố định (`espressif32 @ 6.13.0`, `esp32-camera @ ~2.0.4`) nhằm đảm bảo khả năng tái lập bản dựng hoàn hảo. Bạn có thể dùng PlatformIO IDE (tiện ích mở rộng trên VS Code) hoặc PlatformIO Core CLI:
+```bash
+# Biên dịch firmware
+pio run -e esp32-s3-devkitc-1
+
+# Nạp vào board ESP32-S3 qua cổng COM
+pio run -e esp32-s3-devkitc-1 -t upload
+```
+
+---
+
+## 3. Cấu Hình Wi-Fi & Máy Chủ
+
+Để bảo vệ thông tin mạng và tránh lộ mật khẩu khi chia sẻ mã nguồn lên GitHub:
+1. Sao chép tệp mẫu `src/wifi_credentials.example.h` thành `src/wifi_credentials.h`:
+   ```bash
+   cp src/wifi_credentials.example.h src/wifi_credentials.h
+   ```
+2. Mở tệp `src/wifi_credentials.h` và cập nhật thông tin mạng:
+   ```cpp
+   #define WIFI_SSID1 "Ten_Wifi_1"
+   #define WIFI_PASS1 "MatKhau_Wifi_1"
+
+   #define WIFI_SSID2 "Ten_Wifi_2"
+   #define WIFI_PASS2 "MatKhau_Wifi_2"
+
+   // (Tùy chọn) Địa chỉ IP cố định của Server khi router bật AP Isolation chặn UDP Broadcast:
+   // #define DEFAULT_SERVER_HOST "192.168.1.100"
+   ```
+3. ESP32 sử dụng `WiFiMulti` để tự động dò tìm và kết nối tới điểm truy cập mạnh nhất trong danh sách.
+4. Tệp `src/wifi_credentials.h` đã được đưa vào `.gitignore`, an toàn không bị commit vào git repository.
+
+---
+
+## 4. Giao Thức Truyền Dữ Liệu (TCP Stream Protocol v3)
+
+Hệ thống sử dụng socket TCP nhị phân chuyên dụng (Port `5001`) để truyền luồng ảnh và trạng thái đếm với độ trễ thấp nhất.
+
+### 4.1. Cấu trúc Header Gói Tin Protocol v3 (28 bytes)
+Mỗi khung hình gửi từ ESP32-S3 bao gồm header 28 bytes cố định (`0xAA55AA56`), theo sau là dữ liệu ảnh JPEG:
+```c
+struct __attribute__((packed)) StreamPacketHeader {
+    uint32_t magic;      // 0xAA55AA56 (Magic định danh Protocol v3) (4 bytes)
+    uint16_t epoch;      // Epoch hiện tại (2 bytes)
+    uint16_t cs;         // Số ốc trong frame hiện tại (Current Screws) (2 bytes)
+    uint16_t cn;         // Số tán trong frame hiện tại (Current Nuts) (2 bytes)
+    uint16_t fps;        // FPS * 10 (ví dụ 225 = 22.5 FPS) (2 bytes)
+    uint16_t ai_time_ms; // Thời gian xử lý AI (ms) (2 bytes)
+    uint16_t version;    // Phiên bản giao thức: 3 (2 bytes)
+    uint32_t ts;         // Tổng số ốc tích lũy (Total Screws - uint32_t chống tràn) (4 bytes)
+    uint32_t tn;         // Tổng số tán tích lũy (Total Nuts - uint32_t chống tràn) (4 bytes)
+    uint32_t jpg_len;    // Độ dài dữ liệu JPEG đi kèm (4 bytes)
+};
+```
+- Định dạng giải mã trong Python: `struct.unpack("<I6H3I", data)` (28 bytes).
+- Trường `ts` và `tn` dùng `uint32_t` cho phép đếm vượt 65.535 sản phẩm mà không bị tràn bộ đếm.
+
+### 4.2. Bảo Vệ Kết Nối & Xác Thực Thiết Bị (Anti-Hijack & Device Token Auth)
+- **Xác thực thiết bị qua TCP Token:** Khi thiết lập `TCP_STREAM_TOKEN` (hoặc `SERVER_AUTH_TOKEN`), ESP32-S3 gửi dòng định danh `AUTH:<token>\n` ngay sau khi mở kết nối socket. Máy chủ kiểm tra chuỗi token này trước khi nhận dữ liệu. Bất kỳ thiết bị lạ hoặc client trái phép nào không có token sẽ bị ngắt kết nối ngay lập tức mà **không thể chiếm luồng**.
+- **Chống làm đứt luồng camera đang hoạt động:** Kết nối mới buộc phải vượt qua bước xác thực token và kiểm tra tính hợp lệ của Header gói tin (`magic == 0xAA55AA56`, `version == 3`, payload hợp lệ) thì máy chủ mới chuyển quyền `active_stream_conn`. Các gói tin thăm dò, quét cổng LAN sai định dạng hoàn toàn không làm ảnh hưởng hay ngắt quãng kết nối của ESP32.
+- **Tương thích & Cảnh báo firmware cũ:** Nếu thiết bị chạy firmware cũ (Protocol v2) kết nối vào, máy chủ nhận diện qua magic `0xAA55AA55` và ghi log từ chối rõ ràng yêu cầu cập nhật firmware.
+
+### 4.3. Cơ chế Reset Đồng Bộ & Chống Phân Mảnh TCP ACK
+- Khi người dùng nhấn nút Reset trên giao diện Web (gọi API REST `POST /reset`, hỗ trợ cả `GET /reset` cho tương thích ngược), máy chủ tăng `server_epoch`, lưu phiên đếm vừa hoàn tất vào lịch sử, và gửi gói phản hồi ACK 4 byte: `(0x55AA << 16) | epoch`.
+- Trên ESP32, bộ đệm tích lũy `reset_rx_buf[4]` tiếp nhận gói ACK qua nhiều lần `recv()` phi phong bế (non-blocking) nếu xảy ra phân mảnh TCP, đảm bảo chỉ thực thi reset khi nhận đủ trọn vẹn 4 bytes. Đồng thời xóa bộ nhớ theo dõi đối tượng tạm dừng (`dormant_tracks`) để chuẩn bị cho phiên đếm mới.
+
+### 4.4. Tự Động Dò Tìm Máy Chủ (UDP Auto-Discovery)
+- Khi khởi động, ESP32 phát gói UDP Broadcast trên cổng `5002` để tự động lấy địa chỉ IP của máy chủ trong mạng LAN.
+- Nếu không có phản hồi UDP (ví dụ Router bật AP Isolation), ESP32 tự động fallback về `DEFAULT_SERVER_HOST` được cấu hình hoặc IP Gateway.
+
+---
+
+## 5. Khởi Chạy Máy Chủ & Cấu Hình Bảo Mật
+
+### 5.1. Khởi động nhanh
+Trên Windows, chạy tệp kịch bản:
+```cmd
+run_server.bat
+```
+Hoặc khởi chạy trực tiếp bằng Python:
+```bash
+python server.py
+```
+Giao diện quản lý hiển thị tại: [http://127.0.0.1:5000/](http://127.0.0.1:5000/)
+
+### 5.2. Biến Môi Trường Cấu Hình Bảo Mật
+| Biến môi trường | Mặc định | Mô tả |
+| :--- | :--- | :--- |
+| `SERVER_BIND_HOST` | `127.0.0.1` | Địa chỉ lắng nghe Web. Đổi thành `0.0.0.0` để cho phép các thiết bị khác trong mạng LAN truy cập. |
+| `TCP_BIND_HOST` | `0.0.0.0` | Địa chỉ lắng nghe kênh TCP stream từ ESP32. |
+| `SERVER_AUTH_TOKEN`| Tự động sinh | Khóa bảo mật API Web. Khi chạy nội bộ `127.0.0.1`, xác thực mở để thuận tiện phát triển. Khi mở ra mạng LAN (`0.0.0.0`), nếu không đặt biến này hoặc đặt rỗng, hệ thống sẽ tự động tạo một khóa bí mật ngẫu nhiên bảo mật cao và in ra console. |
+| `TCP_STREAM_TOKEN` | Kế thừa Web | Khóa xác thực dành riêng cho kết nối TCP Stream từ ESP32. Nếu không đặt riêng, giá trị sẽ kế thừa từ `SERVER_AUTH_TOKEN`. Cấu hình tương ứng trong `src/wifi_credentials.h` trên ESP32. |
+
+> **Khuyến nghị bảo mật khi mở ra mạng LAN:**
+> Luôn đặt `SERVER_AUTH_TOKEN` và cấu hình token tương ứng trong `src/wifi_credentials.h`:
+> ```bash
+> set SERVER_BIND_HOST=0.0.0.0
+> set SERVER_AUTH_TOKEN=MatKhauBaoMatCuaBan_123
+> python server.py
+> ```
+> Khi đó các API nhạy cảm (`/reset`, `/clear_history`, `/upload`, `/snapshot`, `/video_feed`, `/status`) bắt buộc phải truyền token qua Header `X-Auth-Token: <token>` hoặc tham số `?token=<token>`.
+
+---
+
+## 6. Chạy Kiểm Thử Tự Động (Unit Testing)
+
+Dự án có sẵn bộ kiểm thử tự động toàn diện trong thư mục `test/` kiểm tra các thành phần phần mềm máy chủ và giao thức:
+- **Kiểm thử REST API:** Xác thực các endpoint `/health`, `/status`, `/reset` (phương thức `POST` và `GET`), `/clear_history`, `/export_csv`.
+- **Kiểm thử Bảo mật:** Kiểm tra cơ chế chặn truy cập trái phép khi bật `SERVER_AUTH_TOKEN`, kiểm tra từ chối header giả mạo, token sai và thăm dò port.
+- **Kiểm thử Tương thích Nhị phân C++ / Python:** Kiểm định từng offset và kích thước của các trường trong struct `StreamPacketHeader` (28 bytes) khớp tuyệt đối giữa firmware C++ trên ESP32 và server Python.
+- **Kiểm thử Xác thực TCP Stream:** Mô phỏng thiết bị kết nối với dòng `AUTH:<token>\n`, đảm bảo client lạ hoặc mã độc trong mạng LAN không thể chiếm luồng truyền.
+- **Kiểm thử Lưu trữ Sự kiện & Xuất Báo cáo:** Kiểm tra khả năng lưu trữ không giới hạn vào `detection_events.jsonl` (vượt ngưỡng 500 sự kiện trong RAM) và xuất đầy đủ ra CSV UTF-8.
+- *Lưu ý về phạm vi kiểm thử:* Các tầng phần cứng vật lý (truyền nhận tín hiệu DVP camera OV2640, thanh ghi I2C màn hình LCD, phần mở rộng tập lệnh vector SIMD ESP-NN, phân bổ Octal PSRAM) được xác minh và kiểm thử trực tiếp trên phần cứng ESP32-S3.
+
+Chạy bộ kiểm thử tự động:
+```bash
+python -m unittest test.test_server
+```
+Hoặc:
+```bash
+python -c "import sys; sys.path.insert(0, 'test'); import unittest, test_server; suite = unittest.TestLoader().loadTestsFromModule(test_server); unittest.TextTestRunner(verbosity=2).run(suite)"
+```
+
+---
+
+## 7. Giấy Phép & Bản Quyền (License & Terms)
+
+- **Mã nguồn lõi suy luận nhúng (Edge Impulse SDK Runtime):** Thư viện runtime trong `lib/Detect_inferencing/src/edge-impulse-sdk` sử dụng các thành phần mã nguồn mở bên thứ ba bao gồm TensorFlow Lite for Microcontrollers (Apache-2.0), CMSIS-DSP (Apache-2.0) và KissFFT (BSD-3-Clause).
+- **Trọng số & Mô hình suy luận FOMO sinh tự động (`model-parameters/`, `tflite-model/`):** Được huấn luyện và trích xuất từ nền tảng **Edge Impulse Studio**. Các tệp này chịu sự chi phối bởi **Điều khoản dịch vụ Edge Impulse (Edge Impulse Terms of Service)**: [https://edgeimpulse.com/legal/terms-of-service](https://edgeimpulse.com/legal/terms-of-service). Việc sử dụng cho mục đích thương mại hoặc phân phối lại yêu cầu gói tài khoản/subscription Edge Impulse phù hợp theo chính sách của Edge Impulse Inc.
+- **Mã nguồn ứng dụng dự án:** Toàn bộ firmware ESP32-S3, giao thức truyền tin TCP v3, script build và dashboard Flask thuộc bản quyền tác giả đồ án tốt nghiệp.

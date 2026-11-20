@@ -1,0 +1,3 @@
+# Dependencies for ESP32-S3 TinyML FOMO Flask Dashboard & TCP Stream Server
+flask>=3.0.0,<4.0.0
+pillow>=10.0.0,<12.0.0
