@@ -140,6 +140,7 @@ struct __attribute__((packed)) StreamPacketHeader {
 ## 5. Khởi Chạy Máy Chủ & Cấu Hình Bảo Mật
 
 ### 5.1. Khởi động nhanh
+Mặc định hệ thống khởi động an toàn trên giao diện loopback cục bộ (`127.0.0.1`).
 Trên Windows, chạy tệp kịch bản:
 ```cmd
 run_server.bat
