@@ -6,6 +6,7 @@ import struct
 import socket
 import hashlib
 import secrets
+import threading
 import unittest
 from pathlib import Path
 
@@ -701,6 +702,111 @@ class TestServerEndpoints(unittest.TestCase):
         server.auto_generated_tcp_token = ""
         server.load_server_state()
         self.assertEqual(server.auto_generated_tcp_token, "9f8e7d6c5b4a3210")
+
+    def test_reset_offline_esp32_preserved_across_restart(self):
+        """Lệnh reset khi ESP32 offline được bảo toàn qua restart và gửi lệnh reset khi ESP32 kết nối lại."""
+        # 1. Gọi reset khi ESP32 offline
+        resp = self.client.post("/reset")
+        self.assertEqual(resp.status_code, 200)
+        new_epoch = resp.get_json()["epoch"]
+        self.assertGreaterEqual(new_epoch, 1)
+
+        # Trạng thái trong temp_state_file phải lưu epoch mới và counts = 0
+        with open(self.temp_state_file, "r", encoding="utf-8") as f:
+            state = json.load(f)
+        self.assertEqual(state["server_epoch"], new_epoch)
+        self.assertEqual(state["last_active_counts"]["ts"], 0)
+        self.assertEqual(state["last_active_counts"]["tn"], 0)
+
+        # 2. Giả lập restart: reset RAM về mặc định rồi gọi load_server_state()
+        server.server_epoch = 0
+        server.current_data = {"cs": 0, "cn": 0, "ts": 0, "tn": 0, "fps": 0.0, "ai_time_ms": 0}
+        server.load_server_state()
+
+        # Epoch phải được phục hồi đúng, không bị reset về 0
+        self.assertEqual(server.server_epoch, new_epoch)
+
+        # 3. ESP32 kết nối lại với epoch cũ (epoch 0) và số đếm cũ (ts=50, tn=20)
+        srv_sock, client_sock = socket.socketpair()
+        try:
+            old_ep = 0
+            hdr = struct.pack("<I6H3I", server.MAGIC_V3, old_ep, 1, 1, 200, 40, server.PROTOCOL_VERSION, 50, 20, 10)
+            received_ack = []
+
+            def client_run():
+                ch = client_sock.recv(128).decode('utf-8')
+                nonce = ch.strip().split(":")[1]
+                h = hashlib.sha256(f"{nonce}:{server.TCP_STREAM_TOKEN}".encode('utf-8')).hexdigest()
+                client_sock.sendall(f"AUTH:{h}\n".encode('utf-8') + hdr + b"0123456789")
+                ack = client_sock.recv(4)
+                if len(ack) == 4:
+                    ack_val, = struct.unpack("<I", ack)
+                    received_ack.append(ack_val)
+                client_sock.shutdown(socket.SHUT_WR)
+
+            t = threading.Thread(target=client_run)
+            t.start()
+            server.stream_client_handler(srv_sock, ("192.168.1.116", 61006))
+            t.join()
+
+            # Server phải gửi ACK reset với epoch mới tới ESP32
+            self.assertEqual(len(received_ack), 1)
+            expected_ack = (0x55AA << 16) | (new_epoch & 0xFFFF)
+            self.assertEqual(received_ack[0], expected_ack)
+
+            # Số đếm của server KHÔNG bị ghi đè bởi số đếm cũ 50, 20 của ESP32
+            self.assertEqual(server.current_data["ts"], 0)
+            self.assertEqual(server.current_data["tn"], 0)
+            self.assertEqual(server.server_epoch, new_epoch)
+        finally:
+            client_sock.close()
+
+    def test_saved_state_not_overwritten_by_defaults_on_startup(self):
+        """Đảm bảo trạng thái đã lưu trong server_state.json không bị ghi đè bởi giá trị mặc định khi khởi động."""
+        # Chuẩn bị trước file state đầy đủ
+        saved_data = {
+            "server_epoch": 7,
+            "event_id_counter": 89,
+            "session_start_time": "2026-11-21T01:15:00",
+            "last_active_counts": {"ts": 120, "tn": 60},
+            "auto_generated_tcp_token": "token123456",
+            "auto_generated_web_token": "webtoken789"
+        }
+        with open(self.temp_state_file, "w", encoding="utf-8") as f:
+            json.dump(saved_data, f, indent=2)
+
+        # Giả lập khởi động lại server: biến RAM ban đầu là mặc định
+        server.server_epoch = 0
+        server.event_id_counter = 0
+        server.current_data = {"cs": 0, "cn": 0, "ts": 0, "tn": 0, "fps": 0.0, "ai_time_ms": 0}
+        server.auto_generated_tcp_token = ""
+        server.auto_generated_web_token = ""
+
+        # Nạp trạng thái trước
+        server.load_server_state()
+
+        # Kiểm tra biến RAM đã nhận đúng toàn bộ giá trị đã lưu
+        self.assertEqual(server.server_epoch, 7)
+        self.assertEqual(server.event_id_counter, 89)
+        self.assertEqual(server.current_data["ts"], 120)
+        self.assertEqual(server.current_data["tn"], 60)
+        self.assertEqual(server.auto_generated_tcp_token, "token123456")
+        self.assertEqual(server.auto_generated_web_token, "webtoken789")
+
+        # Giả lập logic kiểm tra token: vì token đã có sẵn nên new_token_generated = False
+        new_token_generated = False
+        if not server.auto_generated_tcp_token:
+            new_token_generated = True
+
+        self.assertFalse(new_token_generated)
+
+        # Đọc lại tệp state trên đĩa để chắc chắn không bị ghi đè về 0
+        with open(self.temp_state_file, "r", encoding="utf-8") as f:
+            persisted = json.load(f)
+        self.assertEqual(persisted["server_epoch"], 7)
+        self.assertEqual(persisted["event_id_counter"], 89)
+        self.assertEqual(persisted["last_active_counts"]["ts"], 120)
+        self.assertEqual(persisted["last_active_counts"]["tn"], 60)
 
 
 if __name__ == "__main__":

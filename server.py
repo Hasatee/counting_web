@@ -40,29 +40,205 @@ if hasattr(sys.stdout, 'reconfigure'):
     except Exception:
         pass
 
-# ----- CẤU HÌNH MÁY CHỦ & BẢO MẬT TRUY CẬP -----
-# Mặc định lắng nghe trên 127.0.0.1 để ngăn chặn thiết bị ngoài truy cập trái phép.
-# Có thể đổi thành 0.0.0.0 bằng biến môi trường SERVER_BIND_HOST khi cần chia sẻ trong LAN.
+# ----- CẤU HÌNH MÁY CHỦ & TRẠNG THÁI TOÀN CỤC -----
 import secrets
 
+app = Flask(__name__)
+
+# ----- ĐẶC TẢ GIAO THỨC TRUYỀN DẪN TCP STREAM V3 -----
+MAGIC_V2 = 0xAA55AA55
+MAGIC_V3 = 0xAA55AA56
+PROTOCOL_NAME = "tcp-stream-v3"
+PROTOCOL_VERSION = 3
+HEADER_FMT = "<I6H3I"
+HEADER_SIZE = struct.calcsize(HEADER_FMT)
+
+# ----- CÁC TỆP DỮ LIỆU BỀN VỮNG -----
 SESSION_FILE = Path(__file__).resolve().parent / "session_history.json"
 EVENTS_FILE = Path(__file__).resolve().parent / "detection_events.jsonl"
 STATE_FILE = Path(__file__).resolve().parent / "server_state.json"
 
-# Nạp trước thông tin token tự sinh từ file trạng thái để bảo toàn qua các lần restart máy chủ
-_saved_state = {}
-if STATE_FILE.exists():
+# ----- TRẠNG THÁI TOÀN CỤC & ĐỒNG BỘ ĐA LUỒNG -----
+latest_frame = None
+latest_frame_time = 0
+current_data = {"cs": 0, "cn": 0, "ts": 0, "tn": 0, "fps": 0.0, "ai_time_ms": 0}
+server_epoch = 0
+esp32_connected = False
+esp32_client_ip = ""
+frame_generation = 0
+server_measured_fps = 0.0
+
+tcp_server_ready = False
+tcp_bind_error = ""
+
+# Giới hạn kết nối TCP đồng thời (chống cạn kiệt tài nguyên / DoS thread exhaustion)
+MAX_CONCURRENT_TCP_CLIENTS = 8
+active_handlers_sem = threading.Semaphore(MAX_CONCURRENT_TCP_CLIENTS)
+
+# Đồng bộ hóa đa luồng (RLock cho phép gọi lồng nhau an toàn)
+data_lock = threading.RLock()
+frame_cond = threading.Condition(data_lock)
+
+# Quản lý kết nối TCP Socket đang hoạt động
+active_stream_conn = None
+active_stream_lock = threading.Lock()
+
+# ----- BỘ NHỚ LỊCH SỬ THỜI GIAN THỰC & PHIÊN ĐẾM BỀN VỮNG -----
+realtime_events = deque(maxlen=500)
+session_history = deque(maxlen=500)
+event_id_counter = 0
+session_id_counter = 0
+session_start_dt = datetime.datetime.now()
+
+auto_generated_tcp_token = ""
+auto_generated_web_token = ""
+
+
+def save_server_state():
+    """Lưu epoch, event counter, số đếm tích lũy và token tự sinh để không bị mất khi khởi động lại máy chủ."""
     try:
-        with open(STATE_FILE, "r", encoding="utf-8") as _sf:
-            _saved_state = json.load(_sf)
-    except Exception:
-        _saved_state = {}
+        with data_lock:
+            state = {
+                "server_epoch": server_epoch,
+                "event_id_counter": event_id_counter,
+                "session_start_time": session_start_dt.isoformat(),
+                "last_active_counts": {
+                    "ts": current_data.get("ts", 0),
+                    "tn": current_data.get("tn", 0)
+                }
+            }
+            if auto_generated_tcp_token:
+                state["auto_generated_tcp_token"] = auto_generated_tcp_token
+            if auto_generated_web_token:
+                state["auto_generated_web_token"] = auto_generated_web_token
+        with open(STATE_FILE, "w", encoding="utf-8") as f:
+            json.dump(state, f, indent=2)
+    except Exception as e:
+        print(f"[State] Lỗi lưu {STATE_FILE.name}: {e}", flush=True)
 
-auto_generated_tcp_token = _saved_state.get("auto_generated_tcp_token", "").strip()
-auto_generated_web_token = _saved_state.get("auto_generated_web_token", "").strip()
 
+def load_server_state():
+    """Nạp trạng thái epoch, event counter và số đếm tích lũy từ tệp JSON."""
+    global server_epoch, event_id_counter, session_start_dt, current_data, auto_generated_tcp_token, auto_generated_web_token
+    if STATE_FILE.exists():
+        try:
+            with open(STATE_FILE, "r", encoding="utf-8") as f:
+                state = json.load(f)
+                server_epoch = state.get("server_epoch", 0)
+                event_id_counter = state.get("event_id_counter", 0)
+                if "auto_generated_tcp_token" in state:
+                    auto_generated_tcp_token = state["auto_generated_tcp_token"].strip()
+                if "auto_generated_web_token" in state:
+                    auto_generated_web_token = state["auto_generated_web_token"].strip()
+                if "session_start_time" in state:
+                    try:
+                        session_start_dt = datetime.datetime.fromisoformat(state["session_start_time"])
+                    except Exception:
+                        pass
+                last_counts = state.get("last_active_counts", {})
+                last_ts = int(last_counts.get("ts", 0))
+                last_tn = int(last_counts.get("tn", 0))
+                with data_lock:
+                    current_data["ts"] = last_ts
+                    current_data["tn"] = last_tn
+                    current_data["epoch"] = server_epoch
+                print(f"[State] Đã nạp trạng thái: epoch={server_epoch}, event_id={event_id_counter}, counts=(ts={last_ts}, tn={last_tn})", flush=True)
+        except Exception as e:
+            print(f"[State] Lỗi nạp {STATE_FILE.name}: {e}", flush=True)
+
+    # Đảm bảo event_id_counter luôn lớn hơn hoặc bằng ID lớn nhất trong EVENTS_FILE
+    if EVENTS_FILE.exists():
+        try:
+            max_id = 0
+            with open(EVENTS_FILE, "r", encoding="utf-8") as f:
+                for line in f:
+                    line = line.strip()
+                    if line:
+                        try:
+                            ev = json.loads(line)
+                            max_id = max(max_id, ev.get("id", 0))
+                        except Exception:
+                            pass
+            if max_id > event_id_counter:
+                event_id_counter = max_id
+        except Exception as e:
+            print(f"[State] Lỗi kiểm tra ID sự kiện từ {EVENTS_FILE.name}: {e}", flush=True)
+
+
+def record_current_session_to_history():
+    """Ghi nhận phiên đếm hiện tại vào session_history nếu có sản phẩm đã đếm."""
+    global session_id_counter, session_start_dt
+    with data_lock:
+        cur_ts = current_data.get("ts", 0)
+        cur_tn = current_data.get("tn", 0)
+        if cur_ts > 0 or cur_tn > 0:
+            session_id_counter += 1
+            now_dt = datetime.datetime.now()
+            session_record = {
+                "session_id": session_id_counter,
+                "start_time": session_start_dt.strftime("%H:%M:%S"),
+                "end_time": now_dt.strftime("%H:%M:%S"),
+                "total_screws": cur_ts,
+                "total_nuts": cur_tn,
+                "total_items": cur_ts + cur_tn
+            }
+            session_history.appendleft(session_record)
+            save_session_history()
+            session_start_dt = now_dt
+            return True
+        return False
+
+
+def append_event_log(ev):
+    """Ghi sự kiện đếm nối tiếp vào tệp jsonl bền vững (không bị giới hạn 500 mục khi xuất CSV)."""
+    try:
+        with open(EVENTS_FILE, "a", encoding="utf-8") as f:
+            f.write(json.dumps(ev, ensure_ascii=False) + "\n")
+    except Exception as e:
+        print(f"[Sự kiện] Lỗi ghi {EVENTS_FILE.name}: {e}", flush=True)
+
+
+def load_session_history():
+    """Nạp lịch sử các phiên đếm từ tệp JSON khi máy chủ khởi động."""
+    global session_id_counter, session_history
+    if SESSION_FILE.exists():
+        try:
+            with open(SESSION_FILE, "r", encoding="utf-8") as f:
+                records = json.load(f)
+                if isinstance(records, list):
+                    with data_lock:
+                        for r in reversed(records[:500]):
+                            session_history.appendleft(r)
+                            sid = r.get("session_id", 0)
+                            if sid > session_id_counter:
+                                session_id_counter = sid
+            print(f"[Lịch sử] Đã nạp {len(session_history)} phiên từ {SESSION_FILE.name}", flush=True)
+        except Exception as e:
+            print(f"[Lịch sử] Lỗi nạp lịch sử từ {SESSION_FILE.name}: {e}", flush=True)
+
+
+def save_session_history():
+    """Lưu lịch sử các phiên đếm ra tệp JSON để không bị mất khi khởi động lại máy chủ."""
+    try:
+        with data_lock:
+            records = list(session_history)
+        with open(SESSION_FILE, "w", encoding="utf-8") as f:
+            json.dump(records, f, ensure_ascii=False, indent=2)
+    except Exception as e:
+        print(f"[Lịch sử] Lỗi lưu {SESSION_FILE.name}: {e}", flush=True)
+
+
+# Nạp lịch sử phiên và toàn bộ trạng thái bền vững trước tiên khi tải module
+load_session_history()
+load_server_state()
+
+# ----- CẤU HÌNH MÁY CHỦ & BẢO MẬT TRUY CẬP (SAU KHI ĐÃ NẠP TRẠNG THÁI BỀN VỮNG) -----
+# Mặc định lắng nghe trên 127.0.0.1 để ngăn chặn thiết bị ngoài truy cập trái phép.
+# Có thể đổi thành 0.0.0.0 bằng biến môi trường SERVER_BIND_HOST khi cần chia sẻ trong LAN.
 SERVER_BIND_HOST = os.environ.get("SERVER_BIND_HOST", "127.0.0.1")
 TCP_BIND_HOST = os.environ.get("TCP_BIND_HOST", SERVER_BIND_HOST)
+
+new_token_generated = False
 
 # Quản lý Token xác thực Web API:
 # - Nếu SERVER_AUTH_TOKEN được thiết lập trong biến môi trường: sử dụng giá trị đó.
@@ -86,6 +262,7 @@ if SERVER_BIND_HOST != "127.0.0.1":
         else:
             SERVER_AUTH_TOKEN = secrets.token_hex(16)
             auto_generated_web_token = SERVER_AUTH_TOKEN
+            new_token_generated = True
             print("\n" + "=" * 72)
             print(f"[BẢO MẬT LAN] Máy chủ đang lắng nghe trên mạng LAN ({SERVER_BIND_HOST}).")
             print("Biến môi trường SERVER_AUTH_TOKEN chưa được đặt hoặc bị rỗng!")
@@ -135,6 +312,7 @@ if is_tcp_on_lan:
             else:
                 TCP_STREAM_TOKEN = secrets.token_hex(16)
                 auto_generated_tcp_token = TCP_STREAM_TOKEN
+                new_token_generated = True
                 print("\n" + "=" * 72)
                 print(f"[BẢO MẬT TCP STREAM] Kênh TCP đang mở trên mạng LAN ({TCP_BIND_HOST}:5001).")
                 print("Khóa TCP_STREAM_TOKEN chưa được đặt (hệ thống từ chối dùng khóa mặc định công khai).")
@@ -152,183 +330,12 @@ if is_tcp_on_lan:
             print("Bất kỳ ai trên cùng mạng LAN có mã nguồn đều có thể xác thực và giả mạo luồng ESP32.")
             print("!" * 72 + "\n", flush=True)
 
-app = Flask(__name__)
-
-# ----- ĐẶC TẢ GIAO THỨC TRUYỀN DẪN TCP STREAM V3 -----
-MAGIC_V2 = 0xAA55AA55
-MAGIC_V3 = 0xAA55AA56
-PROTOCOL_NAME = "tcp-stream-v3"
-PROTOCOL_VERSION = 3
-HEADER_FMT = "<I6H3I"
-HEADER_SIZE = struct.calcsize(HEADER_FMT)
-
-# ----- TRẠNG THÁI TOÀN CỤC -----
-latest_frame = None
-latest_frame_time = 0
-current_data = {"cs": 0, "cn": 0, "ts": 0, "tn": 0, "fps": 0.0, "ai_time_ms": 0}
-server_epoch = 0
-esp32_connected = False
-esp32_client_ip = ""
-frame_generation = 0
-server_measured_fps = 0.0
-
-tcp_server_ready = False
-tcp_bind_error = ""
-
-# Giới hạn kết nối TCP đồng thời (chống cạn kiệt tài nguyên / DoS thread exhaustion)
-MAX_CONCURRENT_TCP_CLIENTS = 8
-active_handlers_sem = threading.Semaphore(MAX_CONCURRENT_TCP_CLIENTS)
-
-# Đồng bộ hóa đa luồng (RLock cho phép gọi lồng nhau an toàn)
-data_lock = threading.RLock()
-frame_cond = threading.Condition(data_lock)
-
-# Quản lý kết nối TCP Socket đang hoạt động
-active_stream_conn = None
-active_stream_lock = threading.Lock()
-
-# ----- BỘ NHỚ LỊCH SỬ THỜI GIAN THỰC & PHIÊN ĐẾM BỀN VỮNG -----
-realtime_events = deque(maxlen=500)
-session_history = deque(maxlen=500)
-event_id_counter = 0
-session_id_counter = 0
-session_start_dt = datetime.datetime.now()
-
-def save_server_state():
-    """Lưu epoch, event counter, số đếm tích lũy và token tự sinh để không bị mất khi khởi động lại máy chủ."""
-    try:
-        with data_lock:
-            state = {
-                "server_epoch": server_epoch,
-                "event_id_counter": event_id_counter,
-                "session_start_time": session_start_dt.isoformat(),
-                "last_active_counts": {
-                    "ts": current_data.get("ts", 0),
-                    "tn": current_data.get("tn", 0)
-                }
-            }
-            if auto_generated_tcp_token:
-                state["auto_generated_tcp_token"] = auto_generated_tcp_token
-            if auto_generated_web_token:
-                state["auto_generated_web_token"] = auto_generated_web_token
-        with open(STATE_FILE, "w", encoding="utf-8") as f:
-            json.dump(state, f, indent=2)
-    except Exception as e:
-        print(f"[State] Lỗi lưu {STATE_FILE.name}: {e}", flush=True)
-
-def load_server_state():
-    """Nạp trạng thái epoch, event counter và số đếm tích lũy từ tệp JSON."""
-    global server_epoch, event_id_counter, session_start_dt, current_data, auto_generated_tcp_token, auto_generated_web_token
-    if STATE_FILE.exists():
-        try:
-            with open(STATE_FILE, "r", encoding="utf-8") as f:
-                state = json.load(f)
-                server_epoch = state.get("server_epoch", 0)
-                event_id_counter = state.get("event_id_counter", 0)
-                if "auto_generated_tcp_token" in state:
-                    auto_generated_tcp_token = state["auto_generated_tcp_token"]
-                if "auto_generated_web_token" in state:
-                    auto_generated_web_token = state["auto_generated_web_token"]
-                if "session_start_time" in state:
-                    try:
-                        session_start_dt = datetime.datetime.fromisoformat(state["session_start_time"])
-                    except Exception:
-                        pass
-                last_counts = state.get("last_active_counts", {})
-                last_ts = int(last_counts.get("ts", 0))
-                last_tn = int(last_counts.get("tn", 0))
-                with data_lock:
-                    current_data["ts"] = last_ts
-                    current_data["tn"] = last_tn
-                    current_data["epoch"] = server_epoch
-                print(f"[State] Đã nạp trạng thái: epoch={server_epoch}, event_id={event_id_counter}, counts=(ts={last_ts}, tn={last_tn})", flush=True)
-        except Exception as e:
-            print(f"[State] Lỗi nạp {STATE_FILE.name}: {e}", flush=True)
-
-    # Đảm bảo event_id_counter luôn lớn hơn hoặc bằng ID lớn nhất trong EVENTS_FILE
-    if EVENTS_FILE.exists():
-        try:
-            max_id = 0
-            with open(EVENTS_FILE, "r", encoding="utf-8") as f:
-                for line in f:
-                    line = line.strip()
-                    if line:
-                        try:
-                            ev = json.loads(line)
-                            max_id = max(max_id, ev.get("id", 0))
-                        except Exception:
-                            pass
-            if max_id > event_id_counter:
-                event_id_counter = max_id
-        except Exception as e:
-            print(f"[State] Lỗi kiểm tra ID sự kiện từ {EVENTS_FILE.name}: {e}", flush=True)
-
-# Tự động lưu token vừa sinh lần đầu để bảo toàn qua các lần restart
-if auto_generated_tcp_token or auto_generated_web_token:
+# Chỉ lưu lại server_state.json nếu CÓ TOKEN MỚI được tự sinh trong lần khởi động này.
+# Vì load_server_state() đã nạp đầy đủ server_epoch, event_id_counter và last_active_counts trước đó,
+# việc lưu token mới đảm bảo không bao giờ làm mất hay ghi đè các trạng thái đếm và lệnh reset đã lưu.
+if new_token_generated:
     save_server_state()
 
-def record_current_session_to_history():
-    """Ghi nhận phiên đếm hiện tại vào session_history nếu có sản phẩm đã đếm."""
-    global session_id_counter, session_start_dt
-    with data_lock:
-        cur_ts = current_data.get("ts", 0)
-        cur_tn = current_data.get("tn", 0)
-        if cur_ts > 0 or cur_tn > 0:
-            session_id_counter += 1
-            now_dt = datetime.datetime.now()
-            session_record = {
-                "session_id": session_id_counter,
-                "start_time": session_start_dt.strftime("%H:%M:%S"),
-                "end_time": now_dt.strftime("%H:%M:%S"),
-                "total_screws": cur_ts,
-                "total_nuts": cur_tn,
-                "total_items": cur_ts + cur_tn
-            }
-            session_history.appendleft(session_record)
-            save_session_history()
-            session_start_dt = now_dt
-            return True
-        return False
-
-def append_event_log(ev):
-    """Ghi sự kiện đếm nối tiếp vào tệp jsonl bền vững (không bị giới hạn 500 mục khi xuất CSV)."""
-    try:
-        with open(EVENTS_FILE, "a", encoding="utf-8") as f:
-            f.write(json.dumps(ev, ensure_ascii=False) + "\n")
-    except Exception as e:
-        print(f"[Sự kiện] Lỗi ghi {EVENTS_FILE.name}: {e}", flush=True)
-
-def load_session_history():
-    """Nạp lịch sử các phiên đếm từ tệp JSON khi máy chủ khởi động."""
-    global session_id_counter, session_history
-    if SESSION_FILE.exists():
-        try:
-            with open(SESSION_FILE, "r", encoding="utf-8") as f:
-                records = json.load(f)
-                if isinstance(records, list):
-                    with data_lock:
-                        for r in reversed(records[:500]):
-                            session_history.appendleft(r)
-                            sid = r.get("session_id", 0)
-                            if sid > session_id_counter:
-                                session_id_counter = sid
-            print(f"[Lịch sử] Đã nạp {len(session_history)} phiên từ {SESSION_FILE.name}", flush=True)
-        except Exception as e:
-            print(f"[Lịch sử] Lỗi nạp lịch sử từ {SESSION_FILE.name}: {e}", flush=True)
-
-def save_session_history():
-    """Lưu lịch sử các phiên đếm ra tệp JSON để không bị mất khi khởi động lại máy chủ."""
-    try:
-        with data_lock:
-            records = list(session_history)
-        with open(SESSION_FILE, "w", encoding="utf-8") as f:
-            json.dump(records, f, ensure_ascii=False, indent=2)
-    except Exception as e:
-        print(f"[Lịch sử] Lỗi lưu {SESSION_FILE.name}: {e}", flush=True)
-
-# Nạp lịch sử phiên và trạng thái bền vững ngay khi tải module
-load_session_history()
-load_server_state()
 
 def _graceful_exit():
     """Tự động lưu lại trạng thái server khi tắt tiến trình (phiên đếm tiếp tục được bảo toàn qua server_state.json)."""
@@ -336,6 +343,7 @@ def _graceful_exit():
         save_server_state()
     except Exception:
         pass
+
 
 atexit.register(_graceful_exit)
 
@@ -1476,15 +1484,16 @@ def stream_client_handler(conn, addr):
                 if current_data.get("ts", 0) > 0 or current_data.get("tn", 0) > 0 or (ts == 0 and tn == 0):
                     check_and_record_event(ts, tn)
             current_data = {
-                "cs": cs,
-                "cn": cn,
-                "ts": ts,
-                "tn": tn,
+                "cs": cs if (server_epoch & 0xFFFF) == (ep & 0xFFFF) else 0,
+                "cn": cn if (server_epoch & 0xFFFF) == (ep & 0xFFFF) else 0,
+                "ts": ts if (server_epoch & 0xFFFF) == (ep & 0xFFFF) else current_data.get("ts", 0),
+                "tn": tn if (server_epoch & 0xFFFF) == (ep & 0xFFFF) else current_data.get("tn", 0),
                 "fps": fps_x10 / 10.0,
                 "ai_time_ms": ai_time_ms,
                 "epoch": server_epoch
             }
-            save_server_state()
+            if (server_epoch & 0xFFFF) == (ep & 0xFFFF):
+                save_server_state()
             frame_cond.notify_all()
 
         rx_count = 1
@@ -1532,10 +1541,10 @@ def stream_client_handler(conn, addr):
                     event_recorded = check_and_record_event(ts, tn)
 
                 current_data = {
-                    "cs": cs,
-                    "cn": cn,
-                    "ts": ts,
-                    "tn": tn,
+                    "cs": cs if (server_epoch & 0xFFFF) == (ep & 0xFFFF) else 0,
+                    "cn": cn if (server_epoch & 0xFFFF) == (ep & 0xFFFF) else 0,
+                    "ts": ts if (server_epoch & 0xFFFF) == (ep & 0xFFFF) else current_data.get("ts", 0),
+                    "tn": tn if (server_epoch & 0xFFFF) == (ep & 0xFFFF) else current_data.get("tn", 0),
                     "fps": fps_val,
                     "ai_time_ms": ai_time_ms,
                     "epoch": server_epoch
