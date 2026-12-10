@@ -3,13 +3,13 @@
   "model": "Edge Impulse FOMO MobileNetV2 0.35 INT8 (256x256 FCN -> lưới 32x32)",
   "camera_resolution": "320x320",
   "ai_latency_target_ms": 500,
-  "updated_at": "2026-12-10 11:22:43",
+  "updated_at": "2026-12-10 14:04:23",
   "active_counts": {
-    "ts": 48,
+    "ts": 437,
     "tn": 0
   },
   "sessions_count": 4,
-  "events_count": 527,
+  "events_count": 916,
   "history_total_screws": 302,
   "history_total_nuts": 12,
   "history_total_items": 314
