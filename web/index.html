@@ -1,0 +1,686 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Mô Hình Đếm & Phân Loại AI - ESP32-S3 FOMO</title>
+    <style>
+        :root {
+            color-scheme: dark;
+            --bg-main: #0f172a;
+            --bg-card: #1e293b;
+            --bg-elevated: rgba(15, 23, 42, 0.72);
+            --border-subtle: rgba(148, 163, 184, 0.22);
+            --text-primary: #f8fafc;
+            --text-secondary: #94a3b8;
+            --accent-amber: #f59e0b;
+            --accent-blue: #38bdf8;
+            --accent-green: #22c55e;
+            --accent-red: #f87171;
+        }
+        * { box-sizing: border-box; margin: 0; padding: 0; }
+        body {
+            background: var(--bg-main);
+            color: var(--text-primary);
+            font-family: 'Segoe UI', system-ui, -apple-system, sans-serif;
+            min-height: 100vh;
+            padding: 20px 16px 48px;
+        }
+        .container {
+            max-width: 960px;
+            margin: 0 auto;
+        }
+        header {
+            text-align: center;
+            margin-bottom: 20px;
+        }
+        h1 {
+            color: var(--accent-amber);
+            font-size: clamp(22px, 3vw, 30px);
+            font-weight: 700;
+            letter-spacing: 0.4px;
+            margin-bottom: 10px;
+        }
+        .subtitle {
+            color: var(--text-secondary);
+            font-size: 13px;
+            margin-bottom: 12px;
+        }
+        .conn-bar {
+            display: inline-flex;
+            align-items: center;
+            gap: 8px;
+            padding: 6px 16px;
+            border-radius: 999px;
+            font-size: 13px;
+            font-weight: 600;
+            margin-bottom: 12px;
+        }
+        .conn-live {
+            background: rgba(34, 197, 94, 0.16);
+            color: #4ade80;
+            border: 1px solid rgba(34, 197, 94, 0.4);
+        }
+        .conn-archive {
+            background: rgba(56, 189, 248, 0.14);
+            color: var(--accent-blue);
+            border: 1px solid rgba(56, 189, 248, 0.35);
+        }
+        .conn-warn {
+            background: rgba(245, 158, 11, 0.16);
+            color: #fbbf24;
+            border: 1px solid rgba(245, 158, 11, 0.4);
+        }
+        .badge-bar {
+            display: flex;
+            flex-wrap: wrap;
+            justify-content: center;
+            gap: 10px;
+            margin-bottom: 18px;
+        }
+        .badge {
+            display: inline-flex;
+            align-items: center;
+            gap: 6px;
+            background: var(--bg-card);
+            border: 1px solid var(--border-subtle);
+            border-radius: 999px;
+            padding: 6px 14px;
+            font-size: 13px;
+            font-weight: 600;
+        }
+        .tunnel-panel {
+            background: var(--bg-card);
+            border: 1px solid var(--border-subtle);
+            border-radius: 14px;
+            padding: 14px 16px;
+            margin-bottom: 20px;
+        }
+        .tunnel-row {
+            display: flex;
+            flex-wrap: wrap;
+            gap: 8px;
+            align-items: center;
+        }
+        .tunnel-panel label {
+            display: block;
+            font-size: 12px;
+            font-weight: 600;
+            color: var(--text-secondary);
+            margin-bottom: 8px;
+        }
+        .tunnel-panel input {
+            flex: 1 1 240px;
+            background: var(--bg-main);
+            color: var(--text-primary);
+            border: 1px solid var(--border-subtle);
+            border-radius: 8px;
+            padding: 9px 12px;
+            font-size: 13px;
+        }
+        .tunnel-panel input:focus {
+            outline: 2px solid var(--accent-blue);
+            border-color: transparent;
+        }
+        .btn {
+            border: none;
+            border-radius: 8px;
+            padding: 9px 16px;
+            font-size: 13px;
+            font-weight: 700;
+            cursor: pointer;
+            transition: opacity 0.15s ease, transform 0.1s ease;
+        }
+        .btn:hover { opacity: 0.92; }
+        .btn:active { transform: scale(0.98); }
+        .btn-primary { background: #2563eb; color: #fff; }
+        .btn-amber { background: linear-gradient(135deg, #f59e0b, #d97706); color: #fff; }
+        .btn-green { background: #059669; color: #fff; }
+        .btn-ghost {
+            background: transparent;
+            color: var(--text-secondary);
+            border: 1px solid var(--border-subtle);
+        }
+        .camera-wrap {
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            margin-bottom: 22px;
+        }
+        .camera-box {
+            width: 320px;
+            height: 320px;
+            max-width: 100%;
+            border-radius: 16px;
+            overflow: hidden;
+            border: 2px solid rgba(245, 158, 11, 0.7);
+            background: #020617;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            box-shadow: 0 14px 35px rgba(0, 0, 0, 0.45);
+        }
+        .camera-box img {
+            width: 100%;
+            height: 100%;
+            object-fit: contain;
+            display: block;
+        }
+        .camera-placeholder {
+            padding: 20px;
+            text-align: center;
+            color: var(--text-secondary);
+            font-size: 13px;
+            line-height: 1.6;
+        }
+        .camera-placeholder strong {
+            display: block;
+            color: var(--accent-amber);
+            font-size: 15px;
+            margin-bottom: 8px;
+        }
+        .stats-grid {
+            display: grid;
+            grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
+            gap: 14px;
+            margin-bottom: 22px;
+        }
+        .stat-card {
+            background: var(--bg-card);
+            border: 1px solid var(--border-subtle);
+            border-radius: 14px;
+            padding: 16px;
+            text-align: center;
+        }
+        .stat-card.total {
+            border-color: rgba(56, 189, 248, 0.45);
+            background: rgba(30, 58, 138, 0.22);
+        }
+        .stat-value {
+            font-size: 34px;
+            font-weight: 800;
+            line-height: 1.15;
+            margin-bottom: 4px;
+        }
+        .stat-label {
+            font-size: 13px;
+            color: var(--text-secondary);
+        }
+        .color-s { color: var(--accent-red); }
+        .color-n { color: #4ade80; }
+        .color-t { color: var(--accent-blue); }
+        .actions-bar {
+            display: flex;
+            flex-wrap: wrap;
+            justify-content: center;
+            gap: 10px;
+            margin-bottom: 22px;
+        }
+        .panel {
+            background: var(--bg-card);
+            border: 1px solid var(--border-subtle);
+            border-radius: 14px;
+            padding: 16px;
+            margin-bottom: 18px;
+        }
+        .panel-head {
+            display: flex;
+            flex-wrap: wrap;
+            justify-content: space-between;
+            align-items: center;
+            gap: 10px;
+            margin-bottom: 12px;
+        }
+        .panel-head h2 {
+            font-size: 16px;
+            color: var(--accent-amber);
+        }
+        .table-wrap {
+            overflow-x: auto;
+            max-height: 320px;
+            overflow-y: auto;
+            border-radius: 10px;
+            border: 1px solid rgba(148, 163, 184, 0.14);
+        }
+        table {
+            width: 100%;
+            border-collapse: collapse;
+            font-size: 13px;
+        }
+        thead th {
+            position: sticky;
+            top: 0;
+            background: #0f172a;
+            color: var(--text-secondary);
+            text-align: center;
+            padding: 10px 8px;
+            border-bottom: 1px solid var(--border-subtle);
+        }
+        tbody td {
+            text-align: center;
+            padding: 9px 8px;
+            border-bottom: 1px solid rgba(148, 163, 184, 0.1);
+        }
+        tbody tr:hover { background: rgba(148, 163, 184, 0.06); }
+        .pill {
+            display: inline-block;
+            padding: 2px 9px;
+            border-radius: 999px;
+            font-size: 12px;
+            font-weight: 700;
+            margin: 0 2px;
+        }
+        .pill-s { background: rgba(239, 68, 68, 0.2); color: #f87171; }
+        .pill-n { background: rgba(34, 197, 94, 0.2); color: #4ade80; }
+        footer {
+            text-align: center;
+            font-size: 12px;
+            color: var(--text-secondary);
+            margin-top: 22px;
+        }
+        footer a { color: var(--accent-blue); text-decoration: none; }
+    </style>
+</head>
+<body>
+    <main class="container">
+        <header>
+            <h1>Hệ Thống Phân Loại &amp; Đếm Đối Tượng AI</h1>
+            <p class="subtitle">ESP32-S3 Edge AI · FOMO MobileNetV2 0.35 INT8 (256×256 FCN · &lt; 0.5s) · Camera 320×320</p>
+            <div>
+                <span id="conn_status" class="conn-bar conn-archive">
+                    ☁️ Chế độ dữ liệu đồng bộ GitHub / Cloudflare
+                </span>
+            </div>
+            <div class="badge-bar">
+                <span class="badge" style="color:#fbbf24">📷 Ảnh: <span id="cam_res">320×320</span></span>
+                <span class="badge" style="color:#38bdf8">⚡ Cam: <span id="cam_fps">--</span> FPS</span>
+                <span class="badge" style="color:#a78bfa">📡 Web: <span id="web_fps">--</span> FPS</span>
+                <span class="badge" id="ai_badge" style="color:#4ade80">🧠 Xử lý AI: <span id="ai_time">--</span> ms</span>
+                <span class="badge" style="color:#94a3b8">⏱ Trễ luồng: <span id="stream_lat">--</span> ms</span>
+            </div>
+        </header>
+
+        <section class="tunnel-panel" aria-label="Kết nối Cloudflare Tunnel">
+            <label for="backend_url">🔗 Liên kết trực tiếp Camera ESP32-S3 (dán URL Cloudflare Tunnel từ <code>run_cloudflare_tunnel.bat</code>, bỏ trống để xem dữ liệu GitHub):</label>
+            <div class="tunnel-row">
+                <input id="backend_url" type="url" placeholder="https://xxxx.trycloudflare.com hoặc https://cam.tenmien.com" autocomplete="off">
+                <input id="auth_token" type="password" placeholder="X-Auth-Token (nếu bật bảo mật)" style="flex:0 1 200px" autocomplete="off">
+                <button class="btn btn-primary" type="button" id="btn_connect">Kết nối Live</button>
+                <button class="btn btn-ghost" type="button" id="btn_disconnect">Chế độ Dữ liệu</button>
+            </div>
+        </section>
+
+        <section class="camera-wrap" aria-label="Luồng hình ảnh Camera ESP32-S3">
+            <div class="camera-box" id="camera_box">
+                <div class="camera-placeholder" id="cam_placeholder">
+                    <strong>AI CAMERA STREAM (320×320)</strong>
+                    Đang hiển thị dữ liệu đếm đồng bộ từ GitHub.<br>
+                    Chạy <code>run_cloudflare_tunnel.bat</code> trên máy tính kết nối ESP32-S3 rồi dán URL Tunnel ở trên để xem camera thời gian thực.
+                </div>
+                <img id="cam_img" alt="Luồng camera ESP32-S3 thời gian thực" width="320" height="320" style="display:none">
+            </div>
+        </section>
+
+        <section class="stats-grid" aria-label="Thống kê số lượng đếm">
+            <div class="stat-card">
+                <div class="stat-value color-s" id="cs_val">0</div>
+                <div class="stat-label">Screws hiện tại</div>
+            </div>
+            <div class="stat-card">
+                <div class="stat-value color-n" id="cn_val">0</div>
+                <div class="stat-label">Nuts hiện tại</div>
+            </div>
+            <div class="stat-card total">
+                <div class="stat-value color-t" id="ts_val">0</div>
+                <div class="stat-label" id="ts_label">Tổng Screws (tất cả phiên)</div>
+            </div>
+            <div class="stat-card total">
+                <div class="stat-value color-n" id="tn_val">0</div>
+                <div class="stat-label" id="tn_label">Tổng Nuts (tất cả phiên)</div>
+            </div>
+        </section>
+
+        <div class="actions-bar">
+            <button class="btn btn-amber" type="button" id="btn_reset" style="display:none">🔄 Reset Bộ Đếm (Live)</button>
+            <button class="btn btn-green" type="button" id="btn_export">📥 Xuất Excel (CSV)</button>
+        </div>
+
+        <section class="panel" aria-label="Nhật ký phát hiện thời gian thực">
+            <div class="panel-head">
+                <h2>📋 Nhật Ký Phát Hiện (Detection Log)</h2>
+                <span id="log_meta" style="font-size:12px;color:#94a3b8"></span>
+            </div>
+            <div class="table-wrap">
+                <table>
+                    <thead>
+                        <tr>
+                            <th>Thời gian</th>
+                            <th>Đối tượng vừa đếm</th>
+                            <th>Tổng Screws</th>
+                            <th>Tổng Nuts</th>
+                            <th>Tổng cộng</th>
+                        </tr>
+                    </thead>
+                    <tbody id="events_tbody">
+                        <tr><td colspan="5" style="color:#94a3b8">Đang tải dữ liệu...</td></tr>
+                    </tbody>
+                </table>
+            </div>
+        </section>
+
+        <section class="panel" aria-label="Lịch sử các phiên đếm">
+            <div class="panel-head">
+                <h2>🗂️ Lịch Sử Các Phiên Đếm (Session History)</h2>
+                <span id="session_meta" style="font-size:12px;color:#94a3b8"></span>
+            </div>
+            <div class="table-wrap">
+                <table>
+                    <thead>
+                        <tr>
+                            <th>Phiên #</th>
+                            <th>Bắt đầu</th>
+                            <th>Kết thúc</th>
+                            <th>Tổng Screws</th>
+                            <th>Tổng Nuts</th>
+                            <th>Tổng cộng</th>
+                        </tr>
+                    </thead>
+                    <tbody id="sessions_tbody">
+                        <tr><td colspan="6" style="color:#94a3b8">Đang tải dữ liệu...</td></tr>
+                    </tbody>
+                </table>
+            </div>
+        </section>
+
+        <footer>
+            Mã nguồn &amp; dữ liệu đồng bộ từ
+            <a href="https://github.com/Hasatee/counting_web" target="_blank" rel="noopener noreferrer">github.com/Hasatee/counting_web</a>
+            · Triển khai qua Cloudflare
+        </footer>
+    </main>
+
+    <script>
+        const STORAGE_BACKEND = "counting_web_backend_url";
+        const STORAGE_TOKEN = "counting_web_auth_token";
+
+        let liveBackend = "";
+        let liveToken = "";
+        let pollTimer = null;
+        let currentEvents = [];
+        let currentSessions = [];
+
+        const elConn = document.getElementById("conn_status");
+        const elCamImg = document.getElementById("cam_img");
+        const elCamPh = document.getElementById("cam_placeholder");
+        const elBackend = document.getElementById("backend_url");
+        const elToken = document.getElementById("auth_token");
+        const elBtnReset = document.getElementById("btn_reset");
+
+        function normalizeBackend(raw) {
+            const val = (raw || "").trim().replace(/\/+$/, "");
+            if (!val) return "";
+            try {
+                const u = new URL(val);
+                if (u.protocol === "https:") return u.origin;
+                if (u.protocol === "http:" && (u.hostname === "127.0.0.1" || u.hostname === "localhost")) {
+                    return u.origin;
+                }
+            } catch (_) {}
+            return "";
+        }
+
+        function renderEvents(events) {
+            currentEvents = Array.isArray(events) ? events : [];
+            const tbody = document.getElementById("events_tbody");
+            tbody.textContent = "";
+            document.getElementById("log_meta").textContent = currentEvents.length + " bản ghi gần nhất";
+            if (!currentEvents.length) {
+                const tr = document.createElement("tr");
+                const td = document.createElement("td");
+                td.colSpan = 5;
+                td.style.color = "#94a3b8";
+                td.textContent = "Chưa có sự kiện phát hiện.";
+                tr.appendChild(td);
+                tbody.appendChild(tr);
+                return;
+            }
+            const limit = Math.min(currentEvents.length, 60);
+            for (let i = 0; i < limit; i++) {
+                const ev = currentEvents[i];
+                const tr = document.createElement("tr");
+
+                const tdTime = document.createElement("td");
+                tdTime.textContent = ev.time || "--";
+                tr.appendChild(tdTime);
+
+                const tdDelta = document.createElement("td");
+                if (ev.delta_s > 0) {
+                    const span = document.createElement("span");
+                    span.className = "pill pill-s";
+                    span.textContent = "+" + ev.delta_s + " Screw";
+                    tdDelta.appendChild(span);
+                }
+                if (ev.delta_n > 0) {
+                    const span = document.createElement("span");
+                    span.className = "pill pill-n";
+                    span.textContent = "+" + ev.delta_n + " Nut";
+                    tdDelta.appendChild(span);
+                }
+                tr.appendChild(tdDelta);
+
+                const tdTs = document.createElement("td");
+                tdTs.className = "color-s";
+                tdTs.style.fontWeight = "700";
+                tdTs.textContent = String(ev.total_s ?? 0);
+                tr.appendChild(tdTs);
+
+                const tdTn = document.createElement("td");
+                tdTn.className = "color-n";
+                tdTn.style.fontWeight = "700";
+                tdTn.textContent = String(ev.total_n ?? 0);
+                tr.appendChild(tdTn);
+
+                const tdAll = document.createElement("td");
+                tdAll.style.fontWeight = "700";
+                tdAll.textContent = String(ev.total_all ?? 0);
+                tr.appendChild(tdAll);
+
+                tbody.appendChild(tr);
+            }
+        }
+
+        function renderSessions(sessions) {
+            currentSessions = Array.isArray(sessions) ? sessions : [];
+            const tbody = document.getElementById("sessions_tbody");
+            tbody.textContent = "";
+            document.getElementById("session_meta").textContent = currentSessions.length + " phiên đã lưu";
+            if (!currentSessions.length) {
+                const tr = document.createElement("tr");
+                const td = document.createElement("td");
+                td.colSpan = 6;
+                td.style.color = "#94a3b8";
+                td.textContent = "Chưa có phiên đếm nào được lưu.";
+                tr.appendChild(td);
+                tbody.appendChild(tr);
+                return;
+            }
+            for (const ss of currentSessions) {
+                const tr = document.createElement("tr");
+                const vals = [
+                    "#" + ss.session_id,
+                    ss.start_time || "--",
+                    ss.end_time || "--",
+                    String(ss.total_screws ?? 0),
+                    String(ss.total_nuts ?? 0),
+                    String(ss.total_items ?? 0),
+                ];
+                vals.forEach((v, idx) => {
+                    const td = document.createElement("td");
+                    td.textContent = v;
+                    if (idx === 0) { td.style.color = "#f59e0b"; td.style.fontWeight = "700"; }
+                    if (idx === 3) { td.className = "color-s"; td.style.fontWeight = "700"; }
+                    if (idx === 4) { td.className = "color-n"; td.style.fontWeight = "700"; }
+                    if (idx === 5) { td.style.fontWeight = "700"; }
+                    tr.appendChild(td);
+                });
+                tbody.appendChild(tr);
+            }
+        }
+
+        async function loadStaticArchive() {
+            try {
+                const [sumRes, sesRes, evRes] = await Promise.all([
+                    fetch("./data/summary.json", { cache: "no-store" }),
+                    fetch("./data/session_history.json", { cache: "no-store" }),
+                    fetch("./data/detection_events.json", { cache: "no-store" }),
+                ]);
+                if (sumRes.ok) {
+                    const s = await sumRes.json();
+                    document.getElementById("cs_val").textContent = String(s.active_counts?.ts ?? 0);
+                    document.getElementById("cn_val").textContent = String(s.active_counts?.tn ?? 0);
+                    document.getElementById("ts_val").textContent = String(s.history_total_screws ?? 0);
+                    document.getElementById("tn_val").textContent = String(s.history_total_nuts ?? 0);
+                    document.getElementById("ts_label").textContent = "Tổng Screws (lịch sử phiên)";
+                    document.getElementById("tn_label").textContent = "Tổng Nuts (lịch sử phiên)";
+                    document.getElementById("ai_time").textContent = "< 500";
+                    elConn.className = "conn-bar conn-archive";
+                    elConn.textContent = "☁️ Dữ liệu đồng bộ GitHub/Cloudflare (cập nhật " + (s.updated_at || "--") + ")";
+                }
+                if (sesRes.ok) renderSessions(await sesRes.json());
+                if (evRes.ok) renderEvents(await evRes.json());
+            } catch (err) {
+                elConn.className = "conn-bar conn-warn";
+                elConn.textContent = "⚠️ Không tải được dữ liệu tĩnh ./data/*.json";
+            }
+        }
+
+        function stopLiveMode() {
+            if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
+            liveBackend = "";
+            elCamImg.src = "";
+            elCamImg.style.display = "none";
+            elCamPh.style.display = "block";
+            elBtnReset.style.display = "none";
+            document.getElementById("cam_fps").textContent = "--";
+            document.getElementById("web_fps").textContent = "--";
+            document.getElementById("stream_lat").textContent = "--";
+            localStorage.removeItem(STORAGE_BACKEND);
+            loadStaticArchive();
+        }
+
+        async function pollLiveStatus() {
+            if (!liveBackend) return;
+            try {
+                const headers = liveToken ? { "X-Auth-Token": liveToken } : {};
+                const res = await fetch(liveBackend + "/status", { headers, cache: "no-store" });
+                if (!res.ok) throw new Error("HTTP " + res.status);
+                const d = await res.json();
+
+                document.getElementById("cs_val").textContent = String(d.cs ?? 0);
+                document.getElementById("cn_val").textContent = String(d.cn ?? 0);
+                document.getElementById("ts_val").textContent = String(d.ts ?? 0);
+                document.getElementById("tn_val").textContent = String(d.tn ?? 0);
+                document.getElementById("ts_label").textContent = "Tổng Screws đã đếm";
+                document.getElementById("tn_label").textContent = "Tổng Nuts đã đếm";
+                document.getElementById("cam_fps").textContent = Number(d.fps ?? 0).toFixed(1);
+                document.getElementById("web_fps").textContent = Number(d.stream_fps ?? 0).toFixed(1);
+                document.getElementById("ai_time").textContent = String(d.ai_time_ms ?? "--");
+                document.getElementById("stream_lat").textContent = d.frame_age_ms != null ? String(d.frame_age_ms) : "--";
+
+                const aiBadge = document.getElementById("ai_badge");
+                aiBadge.style.color = (d.ai_time_ms > 0 && d.ai_time_ms < 500) ? "#4ade80" : "#fbbf24";
+
+                if (d.connected) {
+                    elConn.className = "conn-bar conn-live";
+                    elConn.textContent = "🟢 ESP32-S3 Đã kết nối thời gian thực (" + (d.client_ip || "Live") + ")";
+                } else {
+                    elConn.className = "conn-bar conn-warn";
+                    elConn.textContent = "🟡 Đã nối Tunnel — đang chờ ESP32-S3 gửi khung hình...";
+                }
+
+                if (Array.isArray(d.realtime_events)) renderEvents(d.realtime_events);
+                if (Array.isArray(d.session_history)) renderSessions(d.session_history);
+            } catch (err) {
+                elConn.className = "conn-bar conn-warn";
+                elConn.textContent = "⚠️ Chưa kết nối được Tunnel (" + err.message + ")";
+            }
+        }
+
+        function startLiveMode(url, token) {
+            const norm = normalizeBackend(url);
+            if (!norm) {
+                alert("Vui lòng nhập URL HTTPS hợp lệ (ví dụ https://xxxx.trycloudflare.com).");
+                return;
+            }
+            liveBackend = norm;
+            liveToken = (token || "").trim();
+            localStorage.setItem(STORAGE_BACKEND, liveBackend);
+            if (liveToken) localStorage.setItem(STORAGE_TOKEN, liveToken);
+            else localStorage.removeItem(STORAGE_TOKEN);
+
+            const feedUrl = liveBackend + "/video_feed" + (liveToken ? "?token=" + encodeURIComponent(liveToken) : "");
+            elCamPh.style.display = "none";
+            elCamImg.style.display = "block";
+            elCamImg.src = feedUrl;
+            elBtnReset.style.display = "inline-block";
+
+            if (pollTimer) clearInterval(pollTimer);
+            pollLiveStatus();
+            pollTimer = setInterval(pollLiveStatus, 700);
+        }
+
+        document.getElementById("btn_connect").addEventListener("click", () => {
+            startLiveMode(elBackend.value, elToken.value);
+        });
+        document.getElementById("btn_disconnect").addEventListener("click", () => {
+            elBackend.value = "";
+            stopLiveMode();
+        });
+        elBtnReset.addEventListener("click", async () => {
+            if (!liveBackend) return;
+            const headers = liveToken ? { "X-Auth-Token": liveToken } : {};
+            try {
+                await fetch(liveBackend + "/reset", { method: "POST", headers });
+                pollLiveStatus();
+            } catch (err) {
+                alert("Reset thất bại: " + err.message);
+            }
+        });
+        document.getElementById("btn_export").addEventListener("click", () => {
+            if (liveBackend) {
+                const url = liveBackend + "/export_csv" + (liveToken ? "?token=" + encodeURIComponent(liveToken) : "");
+                window.open(url, "_blank", "noopener,noreferrer");
+                return;
+            }
+            const rows = [["ID", "Thoi_gian", "Tang_Screws", "Tang_Nuts", "Tong_Screws", "Tong_Nuts", "Tong_cong"]];
+            for (const ev of currentEvents) {
+                rows.push([ev.id, ev.time, ev.delta_s, ev.delta_n, ev.total_s, ev.total_n, ev.total_all]);
+            }
+            const csv = "\uFEFF" + rows.map(r => r.join(",")).join("\r\n");
+            const blob = new Blob([csv], { type: "text/csv;charset=utf-8;" });
+            const a = document.createElement("a");
+            a.href = URL.createObjectURL(blob);
+            a.download = "bao_cao_dem_oc_tan.csv";
+            a.click();
+            URL.revokeObjectURL(a.href);
+        });
+
+        // Tự động nhận ?backend=... từ URL hoặc từ lần kết nối gần nhất
+        const params = new URLSearchParams(window.location.search);
+        const paramBackend = normalizeBackend(params.get("backend") || "");
+        const savedBackend = normalizeBackend(localStorage.getItem(STORAGE_BACKEND) || "");
+        const savedToken = localStorage.getItem(STORAGE_TOKEN) || "";
+        elToken.value = savedToken;
+
+        if (paramBackend) {
+            elBackend.value = paramBackend;
+            startLiveMode(paramBackend, savedToken);
+        } else if (savedBackend) {
+            elBackend.value = savedBackend;
+            startLiveMode(savedBackend, savedToken);
+        } else {
+            loadStaticArchive();
+        }
+    </script>
+</body>
+</html>

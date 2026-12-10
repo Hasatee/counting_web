@@ -8,9 +8,9 @@ Dữ liệu hình ảnh và số lượng đếm được truyền không dây q
 
 ## 1. Yêu Cầu Phần Cứng & Sơ Đồ Đấu Nối
 
-- **Vi điều khiển:** ESP32-S3-DevKitC-1 hoặc các module ESP32-S3 có **Octal SPI PSRAM** (ví dụ N8R8 hoặc N16R8: Flash 8MB/16MB, OPI PSRAM 8MB).
-  > **Lưu ý quan trọng:** Mô hình FOMO Edge Impulse yêu cầu Tensor Arena khoảng **655.360 bytes** và các bộ đệm ảnh RGB565 / JPEG. Phần cứng **bắt buộc phải có PSRAM** (tối thiểu 2MB, khuyến nghị 8MB OPI PSRAM). Firmware đã tích hợp sẵn cơ chế kiểm tra dung lượng PSRAM lúc khởi động và sẽ dừng an toàn nếu không tìm thấy PSRAM.
-- **Cảm biến hình ảnh:** Camera **OV2640** (cấu hình 96×96 RGB565, upsample nội suy trực tiếp sang 128×128 int8 cho mô hình FOMO).
+- **Vi điều khiển:** ESP32-S3-DevKitC-1 hoặc các module ESP32-S3 có **Octal SPI PSRAM 8MB** (ví dụ N8R8 hoặc N16R8: Flash 8MB/16MB, OPI PSRAM 8MB).
+  > **Lưu ý quan trọng:** Mô hình FOMO Edge Impulse FCN 256×256 RGB (lưới 32×32) kết hợp tăng tốc **ESP-NN S3 PIE SIMD + DRAM Scratchpad + Dual-Core Work-Stealing** sử dụng Tensor Arena khoảng **~1.0 MB** cùng các bộ đệm ảnh 320×320 RGB565 / JPEG trong 8MB OPI PSRAM. Firmware tích hợp **Persistent Interpreter** cấp phát 1 lần duy nhất nhằm loại bỏ hoàn toàn nguy cơ phân mảnh bộ nhớ và đạt độ trễ nhận diện **< 0.5s (~440–475 ms)**.
+- **Cảm biến hình ảnh:** Camera **OV2640** (cấu hình HVGA 480×320 RGB565 trong PSRAM, cắt giữa center-crop ra chuẩn **320×320** nguyên bản tỉ lệ 1:1 cho Web Dashboard và thu phóng bilinear khử răng cưa sang **256×256 RGB** cho mô hình FOMO với độ trễ xử lý AI **< 0.5s**).
 - **Màn hình hiển thị tại chỗ:** LCD I2C 1602 hoặc 2004 (giao tiếp qua I2C, địa chỉ mặc định `0x27`).
 - **Cơ chế Reset:** 
   1. *Reset mềm từ xa:* Nhấn nút **"Reset Bộ Đếm"** trên Web Dashboard hoặc gửi yêu cầu tới API `/reset`. Máy chủ gửi gói ACK đồng bộ epoch để ESP32 xóa bộ đếm tức thời.
@@ -196,7 +196,26 @@ Giao diện quản lý hiển thị tại: [http://127.0.0.1:5000/](http://127.0
 
 ---
 
-## 6. Chạy Kiểm Thử Tự Động (Unit Testing)
+## 6. Triển Khai Giao Diện Web & Dữ Liệu Lên Cloudflare (`mo-hinh-dem-va-phan-loai`)
+
+> **Lưu ý quy tắc DNS:** Tên miền/subdomain trên Internet và Cloudflare chỉ chấp nhận chữ thường (`a-z`), số (`0-9`) và dấu gạch ngang (`-`), không cho phép dấu gạch dưới (`_`). Do đó tên miền chuẩn tương ứng là **`mo-hinh-dem-va-phan-loai`**.
+
+1. **Đồng bộ dữ liệu đếm mới nhất vào thư mục tĩnh `web/data/` (không chứa token/mật khẩu):**
+   ```bash
+   python sync_web_data.py
+   ```
+2. **Liên kết GitHub (`Hasatee/counting_web`) với Cloudflare (Workers Static Assets hoặc Cloudflare Pages):**
+   - Trong Cloudflare Dashboard, chọn **Workers & Pages -> Create -> Import a repository** -> chọn `Hasatee/counting_web` (nhánh `main`).
+   - Đặt tên dự án: **`mo-hinh-dem-va-phan-loai`**.
+   - Đặt thư mục đầu ra tĩnh (**Build output / Assets directory**): **`web`** (để trống Build command).
+   - Sau khi triển khai, truy cập **`https://mo-hinh-dem-va-phan-loai.pages.dev`** (hoặc `mo-hinh-dem-va-phan-loai.<subdomain>.workers.dev`) để xem lịch sử đếm, xuất CSV 24/7.
+3. **Xem Camera ESP32-S3 thời gian thực từ xa qua Cloudflare Tunnel:**
+   - Khởi chạy `run_server.bat` (đặt thêm `SERVER_AUTH_TOKEN` nếu muốn bảo vệ nút Reset công khai), sau đó chạy `run_cloudflare_tunnel.bat`.
+   - Sao chép URL `https://*.trycloudflare.com` (hoặc tên miền riêng nếu đã thêm domain vào Cloudflare DNS) và dán vào thanh **"Liên kết trực tiếp Camera ESP32-S3"** trên giao diện Web Cloudflare.
+
+---
+
+## 7. Chạy Kiểm Thử Tự Động (Unit Testing)
 
 Dự án có sẵn bộ kiểm thử tự động toàn diện trong thư mục `test/` kiểm tra các thành phần phần mềm máy chủ và giao thức:
 - **Kiểm thử REST API:** Xác thực các endpoint `/health`, `/status`, `/reset` (phương thức `POST` và `GET`), `/clear_history`, `/export_csv` (dạng streaming tránh tràn RAM).
@@ -218,8 +237,8 @@ python -c "import sys; sys.path.insert(0, 'test'); import unittest, test_server;
 
 ---
 
-## 7. Giấy Phép & Bản Quyền (License & Terms)
+## 8. Giấy Phép & Bản Quyền (License & Terms)
 
-- **Mã nguồn lõi suy luận nhúng (Edge Impulse SDK Runtime):** Thư viện runtime trong `lib/Detect_inferencing/src/edge-impulse-sdk` sử dụng các thành phần mã nguồn mở bên thứ ba bao gồm TensorFlow Lite for Microcontrollers (Apache-2.0), CMSIS-DSP (Apache-2.0) và KissFFT (BSD-3-Clause).
+- **Mã nguồn lõi suy luận nhúng (Edge Impulse SDK Runtime):** Thư viện runtime trong `lib/do_an_inferencing/src/edge-impulse-sdk` sử dụng các thành phần mã nguồn mở bên thứ ba bao gồm TensorFlow Lite for Microcontrollers (Apache-2.0), CMSIS-DSP (Apache-2.0) và KissFFT (BSD-3-Clause).
 - **Trọng số & Mô hình suy luận FOMO sinh tự động (`model-parameters/`, `tflite-model/`):** Được huấn luyện và trích xuất từ nền tảng **Edge Impulse Studio**. Các tệp này chịu sự chi phối bởi **Điều khoản dịch vụ Edge Impulse (Edge Impulse Terms of Service)**: [https://edgeimpulse.com/legal/terms-of-service](https://edgeimpulse.com/legal/terms-of-service). Việc sử dụng cho mục đích thương mại hoặc phân phối lại yêu cầu gói tài khoản/subscription Edge Impulse phù hợp theo chính sách của Edge Impulse Inc.
 - **Mã nguồn ứng dụng dự án:** Toàn bộ firmware ESP32-S3, giao thức truyền tin TCP v3, script build và dashboard Flask thuộc bản quyền tác giả đồ án tốt nghiệp.

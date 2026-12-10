@@ -26,10 +26,10 @@ venv/
 # Wi-Fi real credentials (bảo vệ thông tin cá nhân khi chia sẻ code)
 src/wifi_credentials.h
 
-# Server runtime generated files / test snapshots
-server_state.json
-session_history.json
-detection_events.jsonl
+# Server runtime generated files / test snapshots (giữ nguyên web/data/*.json cho Cloudflare)
+/server_state.json
+/session_history.json
+/detection_events.jsonl
 *.jsonl
 *.jpg
 *.jpeg

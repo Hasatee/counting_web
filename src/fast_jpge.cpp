@@ -25,7 +25,8 @@
 
 namespace fast_jpge {
 
-    static uint8 s_mcu_internal_buf[11520];
+    // 320 * 3 * 16 = 15360 bytes (H2V2 MCU row buffer in internal SRAM for zero-alloc 320x320 JPEG encoding)
+    static uint8 s_mcu_internal_buf[15360];
 
     static inline void *jpge_malloc(size_t nSize) {
         if (nSize <= sizeof(s_mcu_internal_buf)) {
@@ -47,7 +48,7 @@ namespace fast_jpge {
     enum { M_SOF0 = 0xC0, M_DHT = 0xC4, M_SOI = 0xD8, M_EOI = 0xD9, M_SOS = 0xDA, M_DQT = 0xDB, M_APP0 = 0xE0 };
     enum { DC_LUM_CODES = 12, AC_LUM_CODES = 256, DC_CHROMA_CODES = 12, AC_CHROMA_CODES = 256, MAX_HUFF_SYMBOLS = 257, MAX_HUFF_CODESIZE = 32 };
 
-    static const uint8 s_zag[64] = { 0,1,8,16,9,2,3,10,17,24,32,25,18,11,4,5,12,19,26,33,40,48,41,34,27,20,13,6,7,14,21,28,35,42,49,56,57,50,43,36,29,22,15,23,30,37,44,51,58,59,52,45,38,31,39,46,53,60,61,54,47,55,62,63 };
+    static DRAM_ATTR const uint8 s_zag[64] = { 0,1,8,16,9,2,3,10,17,24,32,25,18,11,4,5,12,19,26,33,40,48,41,34,27,20,13,6,7,14,21,28,35,42,49,56,57,50,43,36,29,22,15,23,30,37,44,51,58,59,52,45,38,31,39,46,53,60,61,54,47,55,62,63 };
     static const int16 s_std_lum_quant[64] = { 16,11,12,14,12,10,16,14,13,14,18,17,16,19,24,40,26,24,22,22,24,49,35,37,29,40,58,51,61,60,57,51,56,55,64,72,92,78,64,68,87,69,55,56,80,109,81,87,95,98,103,104,103,62,77,113,121,112,100,120,92,101,103,99 };
     static const int16 s_std_croma_quant[64] = { 17,18,18,24,21,24,47,26,26,47,99,66,56,66,99,99,99,99,99,99,99,99,99,99,99,99,99,99,99,99,99,99,99,99,99,99,99,99,99,99,99,99,99,99,99,99,99,99,99,99,99,99,99,99,99,99,99,99,99,99,99,99,99,99 };
     static const uint8 s_dc_lum_bits[17] = { 0,0,1,5,1,1,1,1,1,1,0,0,0,0,0,0,0 };
@@ -109,16 +110,49 @@ namespace fast_jpge {
         }
     }
 
+    static bool s_rgb565_ycc_lut_ready = false;
+    static int32 s_y_r[32], s_y_g[64], s_y_b[32];
+    static int32 s_cb_r[32], s_cb_g[64], s_cb_b[32];
+    static int32 s_cr_r[32], s_cr_g[64], s_cr_b[32];
+
+    static void init_rgb565_ycc_lut() {
+        if (s_rgb565_ycc_lut_ready) return;
+        for (int i = 0; i < 32; i++) {
+            int r = (i << 3);
+            int b = (i << 3);
+            s_y_r[i]  = r * YR + 32768;
+            s_y_b[i]  = b * YB;
+            s_cb_r[i] = r * CB_R + (128 << 16) + 32768;
+            s_cb_b[i] = b * CB_B;
+            s_cr_r[i] = r * CR_R + (128 << 16) + 32768;
+            s_cr_b[i] = b * CR_B;
+        }
+        for (int i = 0; i < 64; i++) {
+            int g = (i << 2);
+            s_y_g[i]  = g * YG;
+            s_cb_g[i] = g * CB_G;
+            s_cr_g[i] = g * CR_G;
+        }
+        s_rgb565_ycc_lut_ready = true;
+    }
+
     static inline IRAM_ATTR void RGB565_to_YCC(uint8* pDst, const uint8 *pSrc, int num_pixels) {
-        for ( ; num_pixels; pDst += 3, pSrc += 2, num_pixels--) {
-            const uint8_t b0 = pSrc[0];
-            const uint8_t b1 = pSrc[1];
-            const int r = b0 & 0xF8;
-            const int g = ((b0 & 0x07) << 5) | ((b1 & 0xE0) >> 3);
-            const int b = (b1 & 0x1F) << 3;
-            pDst[0] = static_cast<uint8>((r * YR + g * YG + b * YB + 32768) >> 16);
-            pDst[1] = clamp(128 + ((r * CB_R + g * CB_G + b * CB_B + 32768) >> 16));
-            pDst[2] = clamp(128 + ((r * CR_R + g * CR_G + b * CR_B + 32768) >> 16));
+        // Copy RGB565 scanline from PSRAM into internal stack buffer in one burst to minimize PSRAM stalls
+        uint8_t line_buf[640];
+        const uint8 *src_ptr = pSrc;
+        if (num_pixels <= 320) {
+            memcpy(line_buf, pSrc, (size_t)num_pixels * 2);
+            src_ptr = line_buf;
+        }
+        for ( ; num_pixels; pDst += 3, src_ptr += 2, num_pixels--) {
+            const uint8_t b0 = src_ptr[0];
+            const uint8_t b1 = src_ptr[1];
+            const uint32_t r5 = b0 >> 3;
+            const uint32_t g6 = ((b0 & 0x07) << 3) | (b1 >> 5);
+            const uint32_t b5 = b1 & 0x1F;
+            pDst[0] = static_cast<uint8>((s_y_r[r5] + s_y_g[g6] + s_y_b[b5]) >> 16);
+            pDst[1] = static_cast<uint8>((s_cb_r[r5] + s_cb_g[g6] + s_cb_b[b5]) >> 16);
+            pDst[2] = static_cast<uint8>((s_cr_r[r5] + s_cr_g[g6] + s_cr_b[b5]) >> 16);
         }
     }
 
@@ -490,6 +524,53 @@ namespace fast_jpge {
 
     void IRAM_ATTR jpeg_encoder::code_block(int component_num)
     {
+        // Fast path for flat/near-flat blocks (common on table/conveyor background & chroma):
+        // Skips 2D DCT + 64-coeff quantization when dynamic range is below quantization threshold -> ~2.5x faster JPEG!
+        const int32 flat_thresh = (component_num == 0) ? 12 : 22;
+        sample_array_t mn = m_sample_array[0], mx = m_sample_array[0];
+        int32 sum = 0;
+        for (int k = 0; k < 64; k++)
+        {
+            sample_array_t v = m_sample_array[k];
+            sum += v;
+            if (v < mn) mn = v;
+            if (v > mx) mx = v;
+        }
+        if ((mx - mn) <= flat_thresh)
+        {
+            int32 dc = (sum >= 0) ? ((sum + 4) >> 3) : -(((-sum) + 4) >> 3);
+            int comp_idx = (component_num > 0);
+            int32 q0 = m_quantization_tables[comp_idx][0];
+            uint32 inv0 = m_quantization_inv[comp_idx][0];
+            int16 qdc;
+            if (dc < 0)
+            {
+                int32 j = -dc + (q0 >> 1);
+                qdc = (j < q0) ? 0 : static_cast<int16>(-static_cast<int32>((static_cast<uint32>(j) * inv0) >> 20));
+            }
+            else
+            {
+                int32 j = dc + (q0 >> 1);
+                qdc = (j < q0) ? 0 : static_cast<int16>((static_cast<uint32>(j) * inv0) >> 20);
+            }
+
+            const uint *dc_codes = m_huff_codes[comp_idx];
+            const uint8 *dc_sizes = m_huff_code_sizes[comp_idx];
+            const uint *ac_codes = m_huff_codes[2 + comp_idx];
+            const uint8 *ac_sizes = m_huff_code_sizes[2 + comp_idx];
+
+            int temp1 = qdc - m_last_dc_val[component_num];
+            int temp2 = temp1;
+            m_last_dc_val[component_num] = qdc;
+            if (temp1 < 0) { temp1 = -temp1; temp2--; }
+            int nbits = temp1 ? (32 - __builtin_clz(temp1)) : 0;
+            put_bits(dc_codes[nbits], dc_sizes[nbits]);
+            if (nbits) put_bits(temp2 & ((1 << nbits) - 1), nbits);
+            // EOB (all 63 AC coefficients are 0)
+            put_bits(ac_codes[0], ac_sizes[0]);
+            return;
+        }
+
         DCT2D(m_sample_array);
         load_quantized_coefficients(component_num);
         code_coefficients_pass_two(component_num);
@@ -648,6 +729,7 @@ namespace fast_jpge {
 
         if(!m_huff_initialized){
             m_huff_initialized = true;
+            init_rgb565_ycc_lut();
 
             memcpy(m_huff_bits[0+0], s_dc_lum_bits, 17);    memcpy(m_huff_val[0+0], s_dc_lum_val, DC_LUM_CODES);
             memcpy(m_huff_bits[2+0], s_ac_lum_bits, 17);    memcpy(m_huff_val[2+0], s_ac_lum_val, AC_LUM_CODES);

@@ -13,6 +13,7 @@ import os
 import json
 from pathlib import Path
 from functools import wraps
+from urllib.parse import urlparse
 from flask import Flask, request, jsonify, render_template_string, Response, stream_with_context
 from collections import deque
 import threading
@@ -57,6 +58,7 @@ HEADER_SIZE = struct.calcsize(HEADER_FMT)
 SESSION_FILE = Path(__file__).resolve().parent / "session_history.json"
 EVENTS_FILE = Path(__file__).resolve().parent / "detection_events.jsonl"
 STATE_FILE = Path(__file__).resolve().parent / "server_state.json"
+SERVER_SCRIPT_MTIME = int(Path(__file__).resolve().stat().st_mtime)
 
 # ----- TRẠNG THÁI TOÀN CỤC & ĐỒNG BỘ ĐA LUỒNG -----
 latest_frame = None
@@ -382,16 +384,16 @@ def require_auth(func):
         return func(*args, **kwargs)
     return wrapper
 
-# Tạo ảnh placeholder mặc định khi camera chưa kết nối
+# Tạo ảnh placeholder mặc định (320x320) khi camera chưa kết nối
 def create_placeholder_jpeg(message="Đang chờ kết nối từ ESP32-S3..."):
     try:
         from PIL import Image, ImageDraw
-        img = Image.new('RGB', (384, 384), color=(15, 23, 42))
+        img = Image.new('RGB', (320, 320), color=(15, 23, 42))
         d = ImageDraw.Draw(img)
-        d.rounded_rectangle([(12, 12), (372, 372)], radius=16, outline=(245, 158, 11), width=3)
-        d.text((80, 140), "AI CAMERA STREAM", fill=(245, 158, 11))
-        d.text((60, 180), message, fill=(148, 163, 184))
-        d.text((75, 220), "TCP: 5001 | UDP Auto: 5002", fill=(100, 116, 139))
+        d.rounded_rectangle([(10, 10), (310, 310)], radius=14, outline=(245, 158, 11), width=3)
+        d.text((68, 115), "AI CAMERA STREAM (320x320)", fill=(245, 158, 11))
+        d.text((48, 152), message, fill=(148, 163, 184))
+        d.text((65, 188), "TCP: 5001 | UDP Auto: 5002", fill=(100, 116, 139))
         buf = io.BytesIO()
         img.save(buf, format='JPEG', quality=85)
         return buf.getvalue()
@@ -564,14 +566,18 @@ INDEX_HTML = """
         .img-container {
             position: relative;
             width: 100%;
-            max-width: 440px;
+            max-width: 324px;
             margin: 0 auto 14px auto;
+            transition: max-width 0.2s ease;
+        }
+        .img-container.zoom-hd {
+            max-width: 444px;
         }
         .img-box {
             width: 100%;
             aspect-ratio: 1 / 1;
             border: 2px solid #334155;
-            border-radius: 16px;
+            border-radius: 14px;
             overflow: hidden;
             background: #090d16;
             box-shadow: 0 12px 32px -4px rgba(0, 0, 0, 0.6);
@@ -589,18 +595,17 @@ INDEX_HTML = """
             height: 100%;
             object-fit: contain;
             display: block;
-            border-radius: 14px;
+            border-radius: 12px;
             transition: filter 0.2s;
+        }
+        .render-native {
+            image-rendering: auto;
+            filter: none;
         }
         .render-hd {
             image-rendering: auto;
             image-rendering: -webkit-optimize-contrast;
-            filter: contrast(1.10) brightness(1.02) saturate(1.35);
-        }
-        .render-pixel {
-            image-rendering: pixelated;
-            image-rendering: crisp-edges;
-            filter: none;
+            filter: contrast(1.08) brightness(1.02) saturate(1.20);
         }
         .quality-toggle {
             display: flex;
@@ -860,6 +865,10 @@ INDEX_HTML = """
             </span>
         </div>
         <div class="badge-bar">
+            <span class="fps-badge" style="color: #fbbf24; border-color: rgba(251, 191, 36, 0.35);">
+                <span>📷 Ảnh:</span>
+                <span id="cam_res">320×320</span>
+            </span>
             <span class="fps-badge fps-camera">
                 <span>⚡ Cam:</span>
                 <span id="cam_fps">--</span> FPS
@@ -879,13 +888,13 @@ INDEX_HTML = """
         </div>
     </div>
 
-    <div class="img-container">
+    <div class="img-container" id="img_container">
         <div class="img-box" id="img_box">
-            <img id="cam" class="render-hd" src="/video_feed" alt="Đang kết nối camera...">
+            <img id="cam" class="render-native" width="320" height="320" src="/video_feed" alt="Đang kết nối camera...">
         </div>
         <div class="quality-toggle">
-            <button id="btn_hd" class="q-btn active" onclick="setRenderMode('hd')">✨ Mượt mà HD (Khử răng cưa)</button>
-            <button id="btn_pixel" class="q-btn" onclick="setRenderMode('pixel')">🔲 Chuẩn Pixel (Gốc 96x96)</button>
+            <button id="btn_native" class="q-btn active" onclick="setRenderMode('native')">🎯 Chuẩn gốc 320×320 (1:1)</button>
+            <button id="btn_hd" class="q-btn" onclick="setRenderMode('hd')">🔍 Phóng to HD (440×440)</button>
         </div>
     </div>
 
@@ -1020,21 +1029,27 @@ INDEX_HTML = """
             return '/video_feed' + (authToken ? '?token=' + encodeURIComponent(authToken) + '&' : '?') + 't=' + Date.now();
         }
 
-        // Chuyển đổi chế độ hiển thị HD / Chuẩn Pixel
+        // Chuyển đổi chế độ hiển thị Chuẩn gốc 320x320 (1:1) / Phóng to HD (440x440)
         function setRenderMode(mode) {
+            const imgContainer = document.getElementById('img_container');
             if (mode === 'hd') {
                 camImg.className = 'render-hd';
+                imgContainer.className = 'img-container zoom-hd';
+                document.getElementById('btn_native').className = 'q-btn';
                 document.getElementById('btn_hd').className = 'q-btn active';
-                document.getElementById('btn_pixel').className = 'q-btn';
             } else {
-                camImg.className = 'render-pixel';
+                camImg.className = 'render-native';
+                imgContainer.className = 'img-container';
+                document.getElementById('btn_native').className = 'q-btn active';
                 document.getElementById('btn_hd').className = 'q-btn';
-                document.getElementById('btn_pixel').className = 'q-btn active';
             }
         }
 
-        // Đo FPS hiển thị trên Web trực tiếp từ sự kiện load frame
+        // Đo FPS hiển thị & độ phân giải thực tế trên Web trực tiếp từ sự kiện load frame
         camImg.onload = () => {
+            if (camImg.naturalWidth > 0 && camImg.naturalHeight > 0) {
+                document.getElementById('cam_res').innerText = camImg.naturalWidth + '×' + camImg.naturalHeight;
+            }
             frameCount++;
             const now = performance.now();
             if (now - lastFrameTimestamp >= 1000) {
@@ -1160,9 +1175,12 @@ INDEX_HTML = """
                         const aiEl = document.getElementById('ai_time');
                         const aiBadge = document.getElementById('ai_badge');
                         aiEl.innerText = d.ai_time_ms;
-                        if (d.ai_time_ms < 500) {
+                        if (d.ai_time_ms > 0 && d.ai_time_ms < 500) {
                             aiBadge.style.color = '#4ade80';
                             aiBadge.style.borderColor = 'rgba(74, 222, 128, 0.4)';
+                        } else if (d.ai_time_ms === 0) {
+                            aiBadge.style.color = '#38bdf8';
+                            aiBadge.style.borderColor = 'rgba(56, 189, 248, 0.4)';
                         } else {
                             aiBadge.style.color = '#f87171';
                             aiBadge.style.borderColor = 'rgba(248, 113, 113, 0.4)';
@@ -1173,9 +1191,9 @@ INDEX_HTML = """
 
                     if (d.frame_age_ms !== undefined && d.connected) {
                         document.getElementById('stream_lat').innerText = d.frame_age_ms;
-                        if (d.frame_age_ms > 2500) {
+                        if (d.frame_age_ms > 8000) {
                             stallCount++;
-                            if (stallCount >= 10) {
+                            if (stallCount >= 15) {
                                 stallCount = 0;
                                 camImg.src = getFeedUrl();
                             }
@@ -1455,7 +1473,7 @@ def stream_client_handler(conn, addr):
                     pass
             active_stream_conn = conn
 
-        conn.settimeout(10.0)
+        conn.settimeout(15.0)
         esp32_client_ip = addr[0]
         print(f"[TCP Stream v3] ESP32 đã kết nối và xác thực thành công: {addr}", flush=True)
         with frame_cond:
@@ -1628,16 +1646,24 @@ def tcp_stream_worker():
             time.sleep(0.1)
 
 def generate_mjpeg_stream():
-    """Phát luồng MJPEG mượt mà thời gian thực tới trình duyệt - Khớp 100% với tốc độ camera"""
+    """Phát luồng MJPEG mượt mà thời gian thực tới trình duyệt - Giữ kết nối ổn định, không nháy placeholder khi đang kết nối"""
     last_generation = -1
+    last_sent_time = 0.0
 
     while True:
         with frame_cond:
-            while (esp32_connected or (latest_frame is not None and (time.time() - latest_frame_time < 2.0))) and frame_generation == last_generation:
-                frame_cond.wait(timeout=0.03)
+            while frame_generation == last_generation:
+                frame_cond.wait(timeout=0.05)
+                now_wait = time.time()
+                # Khi đang mất kết nối và frame đã quá cũ (> 6s), phát placeholder định kỳ
+                if (not esp32_connected) and (latest_frame is None or (now_wait - latest_frame_time >= 6.0)):
+                    break
+                # Khi vẫn đang kết nối nhưng frame mới tạm chậm, giữ nguyên khung hình cuối (heartbeat mỗi 1.5s) để trình duyệt không bao giờ ngắt luồng
+                if esp32_connected and latest_frame is not None and (now_wait - last_sent_time >= 1.5):
+                    break
 
             now = time.time()
-            if latest_frame is not None and (now - latest_frame_time < 2.0):
+            if latest_frame is not None and (esp32_connected or (now - latest_frame_time < 6.0)):
                 frame = latest_frame
                 is_placeholder = False
                 last_generation = frame_generation
@@ -1645,6 +1671,7 @@ def generate_mjpeg_stream():
                 frame = PLACEHOLDER_FRAME
                 is_placeholder = True
 
+        last_sent_time = time.time()
         if is_placeholder:
             yield (b'--frame\r\n'
                    b'Content-Type: image/jpeg\r\n'
@@ -1654,6 +1681,55 @@ def generate_mjpeg_stream():
             yield (b'--frame\r\n'
                    b'Content-Type: image/jpeg\r\n'
                    b'Content-Length: ' + str(len(frame)).encode('ascii') + b'\r\n\r\n' + frame + b'\r\n')
+
+# ----- HỖ TRỢ CORS AN TOÀN CHO DASHBOARD CLOUDFLARE (PAGES / WORKERS) -----
+
+def is_allowed_cors_origin(origin):
+    """Chỉ cho phép CORS từ tên miền Cloudflare của dự án hoặc CORS_ALLOWED_ORIGIN cấu hình rõ."""
+    if not origin:
+        return False
+    extra = [o.strip().rstrip("/") for o in os.environ.get("CORS_ALLOWED_ORIGIN", "").split(",") if o.strip()]
+    norm_origin = origin.strip().rstrip("/")
+    if norm_origin in extra:
+        return True
+    try:
+        parsed = urlparse(norm_origin)
+    except Exception:
+        return False
+    if parsed.scheme != "https" or not parsed.hostname:
+        return False
+    host = parsed.hostname.lower()
+    if host == "mo-hinh-dem-va-phan-loai.pages.dev" or host.endswith(".mo-hinh-dem-va-phan-loai.pages.dev"):
+        return True
+    if host.startswith("mo-hinh-dem-va-phan-loai.") and host.endswith(".workers.dev"):
+        return True
+    return False
+
+
+@app.before_request
+def handle_cors_preflight():
+    if request.method == "OPTIONS":
+        origin = request.headers.get("Origin", "")
+        if is_allowed_cors_origin(origin):
+            resp = Response("", status=204)
+            resp.headers["Access-Control-Allow-Origin"] = origin
+            resp.headers["Access-Control-Allow-Methods"] = "GET, POST, OPTIONS"
+            resp.headers["Access-Control-Allow-Headers"] = "Content-Type, X-Auth-Token"
+            resp.headers["Access-Control-Max-Age"] = "600"
+            resp.headers["Vary"] = "Origin"
+            return resp
+    return None
+
+
+@app.after_request
+def attach_cors_headers(response):
+    origin = request.headers.get("Origin", "")
+    if is_allowed_cors_origin(origin):
+        response.headers["Access-Control-Allow-Origin"] = origin
+        response.headers["Access-Control-Allow-Headers"] = "Content-Type, X-Auth-Token"
+        response.headers["Access-Control-Allow-Methods"] = "GET, POST, OPTIONS"
+        response.headers["Vary"] = "Origin"
+    return response
 
 # ----- CÁC ROUTE WEB & API -----
 
@@ -1741,6 +1817,7 @@ def health():
         return jsonify({
             "service": "esp32-screw-counter",
             "protocol": PROTOCOL_NAME,
+            "server_mtime": SERVER_SCRIPT_MTIME,
             "tcp_ready": tcp_server_ready,
             "tcp_port": 5001 if tcp_server_ready else None,
             "tcp_error": tcp_bind_error if not tcp_server_ready else None,

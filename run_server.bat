@@ -7,10 +7,14 @@ echo  Web Dashboard: http://127.0.0.1:5000/
 echo  TCP Stream Port: 5001 | UDP Auto-Discovery: 5002
 echo ========================================================
 
-:: Mặc định máy chủ khởi chạy an toàn trên localhost 127.0.0.1 (ALLOW_INSECURE_DEFAULT_PSK=0).
-:: Để mở kết nối cho thiết bị phần cứng ESP32 qua mạng LAN:
-::   Thiết lập biến môi trường trước khi chạy hoặc bỏ ghi chú (xóa dấu '::') ở các dòng dưới:
-:: set TCP_BIND_HOST=0.0.0.0
+:: Mở cổng TCP 5001 trên mạng LAN/Hotspot cho ESP32-S3 (dùng khóa mặc định trong mạng thử nghiệm).
+:: Web Dashboard vẫn giữ cục bộ tại http://127.0.0.1:5000/ (không yêu cầu đăng nhập token).
+set TCP_BIND_HOST=0.0.0.0
+set ALLOW_INSECURE_DEFAULT_PSK=1
+
+:: Để tăng bảo mật khi dùng trên mạng LAN chung (Cách 2):
+::   Đổi ALLOW_INSECURE_DEFAULT_PSK=0 và đặt cùng TCP_STREAM_TOKEN với src/wifi_credentials.h
+:: set ALLOW_INSECURE_DEFAULT_PSK=0
 :: set TCP_STREAM_TOKEN=KhoaThietBiBiMat_456
 :: set SERVER_BIND_HOST=0.0.0.0
 :: set SERVER_AUTH_TOKEN=MatKhauWebCuaBan_123

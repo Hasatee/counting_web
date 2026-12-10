@@ -808,6 +808,66 @@ class TestServerEndpoints(unittest.TestCase):
         self.assertEqual(persisted["last_active_counts"]["ts"], 120)
         self.assertEqual(persisted["last_active_counts"]["tn"], 60)
 
+    def test_web_camera_320x320_and_latency_threshold(self):
+        """Kiểm tra placeholder và giao diện Web hỗ trợ độ phân giải 320x320 và ngưỡng độ trễ AI < 500ms."""
+        from PIL import Image
+        im = Image.open(io.BytesIO(server.PLACEHOLDER_FRAME))
+        self.assertEqual(im.size, (320, 320))
+
+        resp = self.client.get("/")
+        self.assertEqual(resp.status_code, 200)
+        html = resp.data.decode("utf-8")
+        self.assertIn('width="320" height="320"', html)
+        self.assertIn("320×320", html)
+        self.assertIn("d.ai_time_ms < 500", html)
+
+    def test_mjpeg_keeps_frame_while_connected_no_placeholder_flash(self):
+        """Khi ESP32 vẫn đang kết nối, luồng MJPEG giữ khung hình cuối cùng và không nháy placeholder mất kết nối."""
+        import time
+        orig_frame = server.latest_frame
+        orig_time = server.latest_frame_time
+        orig_conn = server.esp32_connected
+        orig_gen = server.frame_generation
+        try:
+            fake_jpg = b"\xff\xd8\xff\xe0REAL_CAMERA_FRAME\xff\xd9"
+            with server.frame_cond:
+                server.latest_frame = fake_jpg
+                server.latest_frame_time = time.time() - 3.5  # > 2s cũ nhưng ESP32 vẫn connected
+                server.esp32_connected = True
+                server.frame_generation += 1
+
+            gen = server.generate_mjpeg_stream()
+            chunk = next(gen)
+            gen.close()
+            self.assertIn(fake_jpg, chunk)
+            self.assertNotIn(server.PLACEHOLDER_FRAME, chunk)
+
+            # Kiểm tra /health trả về server_mtime cho post_upload.py phát hiện server cũ
+            health_data = self.client.get("/health").get_json()
+            self.assertEqual(health_data.get("server_mtime"), server.SERVER_SCRIPT_MTIME)
+        finally:
+            with server.frame_cond:
+                server.latest_frame = orig_frame
+                server.latest_frame_time = orig_time
+                server.esp32_connected = orig_conn
+                server.frame_generation = orig_gen
+
+    def test_cors_allows_cloudflare_project_origin_only(self):
+        """Chỉ cho phép CORS từ tên miền Cloudflare của dự án (chặn origin lạ)."""
+        allowed = "https://mo-hinh-dem-va-phan-loai.pages.dev"
+        resp = self.client.get("/status", headers={"Origin": allowed})
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.headers.get("Access-Control-Allow-Origin"), allowed)
+
+        preflight = self.client.options("/reset", headers={"Origin": allowed})
+        self.assertEqual(preflight.status_code, 204)
+        self.assertEqual(preflight.headers.get("Access-Control-Allow-Origin"), allowed)
+
+        evil = "https://evil-site.example.com"
+        resp_evil = self.client.get("/status", headers={"Origin": evil})
+        self.assertEqual(resp_evil.status_code, 200)
+        self.assertIsNone(resp_evil.headers.get("Access-Control-Allow-Origin"))
+
 
 if __name__ == "__main__":
     unittest.main()

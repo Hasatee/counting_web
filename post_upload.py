@@ -6,7 +6,7 @@ import sys
 import time
 import webbrowser
 from pathlib import Path
-from urllib.request import Request, urlopen
+from urllib.request import ProxyHandler, Request, build_opener
 
 Import("env")
 if hasattr(env, "IsIntegrationDump") and env.IsIntegrationDump():
@@ -20,6 +20,7 @@ WEB_PORT = 5000
 TCP_PORT = 5001
 SERVICE_ID = "esp32-screw-counter"
 REQUIRED_PROTOCOL = "tcp-stream-v3"
+LOCAL_OPENER = build_opener(ProxyHandler({}))
 
 
 def port_is_open(port):
@@ -33,12 +34,14 @@ def port_is_open(port):
 def is_project_server_running():
     try:
         health_request = Request(WEB_URL + "health")
-        with urlopen(health_request, timeout=0.8) as response:
+        with LOCAL_OPENER.open(health_request, timeout=0.8) as response:
             if response.status != 200:
                 return False
             status = json.loads(response.read().decode("utf-8"))
+        expected_mtime = int(SERVER_FILE.stat().st_mtime) if SERVER_FILE.exists() else None
         return (status.get("service") == SERVICE_ID and
                 status.get("protocol") == REQUIRED_PROTOCOL and
+                status.get("server_mtime") == expected_mtime and
                 status.get("tcp_ready") is True and
                 status.get("tcp_port") == TCP_PORT and
                 port_is_open(TCP_PORT))
@@ -46,23 +49,46 @@ def is_project_server_running():
         return False
 
 
-def is_project_process(pid):
+def is_project_process(pid, health_is_our_service=False):
     """Xác minh PID có đúng là tiến trình Python chạy server.py của chính dự án này hay không."""
     try:
-        cmd = f'powershell -Command "Get-CimInstance Win32_Process -Filter \\"ProcessId = {pid}\\" | Select-Object -Property Name, CommandLine | ConvertTo-Json"'
-        out = subprocess.check_output(cmd, shell=True).decode("utf-8", errors="ignore").strip()
+        ps_script = (
+            f"Get-CimInstance Win32_Process -Filter 'ProcessId = {int(pid)}' "
+            "| Select-Object -Property Name, CommandLine | ConvertTo-Json -Compress"
+        )
+        out = subprocess.check_output(
+            ["powershell", "-NoProfile", "-Command", ps_script],
+            stderr=subprocess.DEVNULL,
+        ).decode("utf-8", errors="ignore").strip()
         if not out:
             return False
         data = json.loads(out)
+        if isinstance(data, list) and data:
+            data = data[0]
         proc_name = (data.get("Name") or "").lower()
         cmd_line = (data.get("CommandLine") or "").lower().replace("/", "\\")
-        
+
         # Chỉ dừng tiến trình nếu đúng là python và đường dẫn lệnh khớp với dự án hiện tại
         is_python = "python" in proc_name
         proj_server_path = str(SERVER_FILE).lower().replace("/", "\\")
         proj_dir_path = str(PROJECT_DIR).lower().replace("/", "\\")
-        is_our_project = proj_server_path in cmd_line or (proj_dir_path in cmd_line and "server.py" in cmd_line)
+        is_our_project = (
+            proj_server_path in cmd_line
+            or (proj_dir_path in cmd_line and "server.py" in cmd_line)
+            or (health_is_our_service and "server.py" in cmd_line)
+        )
         return is_python and is_our_project
+    except Exception:
+        return False
+
+
+def is_health_our_service():
+    try:
+        with LOCAL_OPENER.open(Request(WEB_URL + "health"), timeout=0.8) as response:
+            if response.status != 200:
+                return False
+            status = json.loads(response.read().decode("utf-8"))
+        return status.get("service") == SERVICE_ID
     except Exception:
         return False
 
@@ -70,16 +96,27 @@ def is_project_process(pid):
 def kill_processes_on_ports(ports):
     if os.name != "nt":
         return
+    health_ours = is_health_our_service()
     for port in ports:
         try:
-            cmd = f'powershell -Command "Get-NetTCPConnection -LocalPort {port} -ErrorAction SilentlyContinue | Select-Object -ExpandProperty OwningProcess -Unique"'
-            pids = subprocess.check_output(cmd, shell=True).decode().strip().split()
+            ps_script = (
+                f"Get-NetTCPConnection -LocalPort {int(port)} -State Listen -ErrorAction SilentlyContinue "
+                "| Select-Object -ExpandProperty OwningProcess -Unique"
+            )
+            pids = subprocess.check_output(
+                ["powershell", "-NoProfile", "-Command", ps_script],
+                stderr=subprocess.DEVNULL,
+            ).decode("utf-8", errors="ignore").strip().split()
             for pid in pids:
-                if pid and int(pid) > 0 and int(pid) != os.getpid():
+                if pid and pid.isdigit() and int(pid) > 0 and int(pid) != os.getpid():
                     pid_int = int(pid)
-                    if is_project_process(pid_int):
+                    if is_project_process(pid_int, health_is_our_service=health_ours):
                         print(f"[Post-Upload] Stopping old project server on port {port} (PID {pid_int})...")
-                        subprocess.run(f"taskkill /F /PID {pid_int}", shell=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                        subprocess.run(
+                            ["taskkill", "/F", "/PID", str(pid_int)],
+                            stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL,
+                        )
                     else:
                         print(f"[Post-Upload] CANH BAO: Cong {port} dang duoc su dung boi tien trinh khac (PID {pid_int}). Khong the tu dong dung tien trinh nay.")
         except Exception:
@@ -127,11 +164,16 @@ def after_upload(source, target, env):
     python_bin = "D:\\python\\python.exe" if Path("D:/python/python.exe").exists() else sys.executable
     print(f"[Post-Upload] Khoi dong Server: {python_bin} {SERVER_FILE.name}")
 
+    server_env = os.environ.copy()
+    server_env.setdefault("TCP_BIND_HOST", "0.0.0.0")
+    server_env.setdefault("ALLOW_INSECURE_DEFAULT_PSK", "1")
+
     try:
         log_file = LOG_FILE.open("ab")
         process = subprocess.Popen(
             [python_bin, "-u", str(SERVER_FILE)],
             cwd=str(PROJECT_DIR),
+            env=server_env,
             stdin=subprocess.DEVNULL,
             stdout=log_file,
             stderr=subprocess.STDOUT,

@@ -1,18 +1,21 @@
 // ============================================================================
-// CHƯƠNG TRÌNH ESP32-S3 CAMERA TINYML (MỤC TIÊU 20-30 FPS)
-// - Model AI: Edge Impulse FOMO Object Detection 128x128 (Screws & Nuts)
-// - Camera: OV2640 96x96 RGB565 độ trễ cực thấp trong SRAM nội
-// - Upsampler: 96x96 -> 128x128 siêu tốc (<0.1ms trong IRAM)
-// - Bất đồng bộ FreeRTOS:
-//     + Core 1: Camera Stream (20-30 FPS) + AI Worker song song (không giật khung hình)
-//     + Core 0: TCP Streamer nén JPEG gửi lên Server + LCD 1602 I2C
+// CHƯƠNG TRÌNH ESP32-S3 CAMERA TINYML (FOMO 256x256 RGB FCN, AI < 0.5s)
+// - Model AI: Edge Impulse FOMO MobileNetV2 0.35 INT8 (FCN 256x256 -> lưới 32x32)
+// - Camera: OV2640 HVGA (480x320 RGB565 trong PSRAM) -> Center-Crop 320x320 sắc nét
+// - Tối ưu bộ nhớ & hiệu năng:
+//     + Persistent TFLite Micro Interpreter + ESP-NN S3 DRAM Scratchpad (2x32KB + 12KB)
+//     + Dual-Core Work-Stealing + Fused Inline 1x1 Conv2D PIE SIMD ASM (< 500ms/lần)
+//     + DSP RGB565 -> Int8 RGB trực tiếp qua LUT + Triple-Buffer Zero-Copy TCP Stream
+// - Bất đồng bộ FreeRTOS (Tránh starvation Watchdog IDLE0, không ngắt luồng Web):
+//     + Core 1: AI Worker FOMO 256x256 (~450ms) phối hợp AI_Helper_C0 trên Core 0
+//     + Core 0: Camera Capture + TCP JPEG Streamer (320x320) + WiFi + LCD 1602 I2C
 // - Mạng: Hỗ trợ WiFiMulti kết nối tự động Hotspot PC & Router Tang 1
 // - Cổng Server: 5001 (TCP Stream), 5002 (UDP Discovery), 5000 (Flask Web)
 // ============================================================================
 
 #include <Arduino.h>
 #include <esp_camera.h>
-#include <Detect_inferencing.h>
+#include <do_an_inferencing.h>
 #include <WiFi.h>
 #include <WiFiMulti.h>
 #include <WiFiClient.h>
@@ -26,6 +29,204 @@
 #include <mbedtls/sha256.h>
 #include "fast_to_jpg.h"
 #include "wifi_config.h"
+#include "edge-impulse-sdk/porting/espressif/ESP-NN/include/esp_nn_dualcore.h"
+
+// ----- TĂNG TỐC ESP-NN S3: DRAM SCRATCHPAD + DUAL-CORE WORK-STEALING -----
+// Cấp phát 2 vùng đệm DRAM nội 32KB (16-byte aligned) cho Core 0 & Core 1 + vùng tham số 12KB
+// giúp loại bỏ hoàn toàn bản sao đệm PSRAM (~5.95MB/frame) và chia tải suy luận an toàn trên cả 2 lõi.
+static uint8_t *g_nn_worker_dram_raw[2] = {NULL, NULL};
+static uint8_t *g_nn_worker_dram[2] = {NULL, NULL};
+static uint8_t *g_nn_shared_filter_raw = NULL;
+static int8_t  *g_nn_shared_filter_dram = NULL;
+static int32_t *g_nn_shared_bias_dram = NULL;
+static int32_t *g_nn_shared_shift_dram = NULL;
+static int32_t *g_nn_shared_mult_dram = NULL;
+static volatile int g_nn_dram_ready_flag = 0;
+static volatile int g_nn_dualcore_ready_flag = 0;
+
+static SemaphoreHandle_t xNnHelperStartSem = NULL;
+static SemaphoreHandle_t xNnHelperDoneSem = NULL;
+
+// 0 = IDLE, 1 = PENDING (Core 1 posted), 2 = RUNNING (Core 0 claimed)
+static volatile int32_t g_nn_helper_state = 0;
+// Cờ báo Core 0 đang nén/truyền JPEG -> Core 1 bỏ qua dispatch sang Core 0 ở lớp hiện tại để tránh stall 100ms
+static volatile bool g_core0_busy_streaming = false;
+static volatile bool g_tcp_wants_core0 = false;
+static volatile bool g_frame_waiting_for_tx = false;
+
+static struct {
+    esp_nn_parallel_worker_fn_t fn;
+    void *ctx;
+    volatile int32_t next_unit;
+    int32_t total_units;
+    int32_t chunk_size;
+} g_nn_job;
+
+static void ai_helper_task(void *pvParameters)
+{
+    uint32_t last_yield_ms = millis();
+    while (1)
+    {
+        if (xSemaphoreTake(xNnHelperStartSem, portMAX_DELAY) == pdTRUE)
+        {
+            int32_t expected = 1;
+            if (__atomic_compare_exchange_n(&g_nn_helper_state, &expected, 2, false,
+                                            __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
+            {
+                esp_nn_parallel_worker_fn_t fn = g_nn_job.fn;
+                void *ctx = g_nn_job.ctx;
+                int32_t total = g_nn_job.total_units;
+                int32_t chunk = g_nn_job.chunk_size;
+
+                while (1)
+                {
+                    int32_t start = __atomic_fetch_add(&g_nn_job.next_unit, chunk, __ATOMIC_RELAXED);
+                    if (start >= total)
+                        break;
+                    int32_t end = start + chunk;
+                    if (end > total)
+                        end = total;
+                    fn(0, start, end, ctx);
+                }
+
+                __atomic_store_n(&g_nn_helper_state, 0, __ATOMIC_RELEASE);
+                xSemaphoreGive(xNnHelperDoneSem);
+
+                // Nhường Core 0 sạch sẽ giữa các lớp nếu TCP Stream sẵn sàng nén khung hình mới hoặc đến chu kỳ reset Watchdog IDLE0
+                uint32_t now = millis();
+                if (g_tcp_wants_core0 || g_core0_busy_streaming || (now - last_yield_ms >= 60))
+                {
+                    last_yield_ms = now;
+                    vTaskDelay(1);
+                }
+            }
+        }
+    }
+}
+
+extern "C" void esp_nn_dualcore_init(void)
+{
+    if (g_nn_dram_ready_flag)
+        return;
+
+    for (int i = 0; i < 2; i++)
+    {
+        g_nn_worker_dram_raw[i] = (uint8_t *)heap_caps_malloc(ESP_NN_WORKER_DRAM_SIZE + 16, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+        if (g_nn_worker_dram_raw[i])
+        {
+            uintptr_t addr = ((uintptr_t)g_nn_worker_dram_raw[i] + 15) & ~(uintptr_t)15;
+            g_nn_worker_dram[i] = (uint8_t *)addr;
+        }
+    }
+
+    g_nn_shared_filter_raw = (uint8_t *)heap_caps_malloc(ESP_NN_SHARED_FILTER_DRAM_SIZE + 16, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    if (g_nn_shared_filter_raw)
+    {
+        uintptr_t addr = ((uintptr_t)g_nn_shared_filter_raw + 15) & ~(uintptr_t)15;
+        g_nn_shared_filter_dram = (int8_t *)addr;
+    }
+
+    g_nn_shared_bias_dram  = (int32_t *)heap_caps_malloc(ESP_NN_MAX_CHANNELS_DRAM * sizeof(int32_t), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    g_nn_shared_shift_dram = (int32_t *)heap_caps_malloc(ESP_NN_MAX_CHANNELS_DRAM * sizeof(int32_t), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    g_nn_shared_mult_dram  = (int32_t *)heap_caps_malloc(ESP_NN_MAX_CHANNELS_DRAM * sizeof(int32_t), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+
+    if (g_nn_worker_dram[0] && g_nn_worker_dram[1] && g_nn_shared_filter_dram &&
+        g_nn_shared_bias_dram && g_nn_shared_shift_dram && g_nn_shared_mult_dram)
+    {
+        g_nn_dram_ready_flag = 1;
+        xNnHelperStartSem = xSemaphoreCreateBinary();
+        xNnHelperDoneSem = xSemaphoreCreateBinary();
+        if (xNnHelperStartSem && xNnHelperDoneSem)
+        {
+            // Core 0 Priority 3 (ngang Camera, cao hơn TCP Stream Pri 2 -> không bao giờ bị ngắt giữa chunk gây stall Core 1,
+            // nhưng chủ động nhường giữa các lớp cho TCP Stream và IDLE0 khi có frame chờ truyền!)
+            if (xTaskCreatePinnedToCore(ai_helper_task, "AI_Helper_C0", 1024 * 6, NULL, 3, NULL, 0) == pdPASS)
+            {
+                g_nn_dualcore_ready_flag = 1;
+            }
+        }
+        Serial.printf("[ESP-NN S3] DRAM Scratchpad OK (2x32KB + 12KB) | Dual-Core: %s | Free DRAM: %u KB\n",
+                      g_nn_dualcore_ready_flag ? "ON" : "OFF",
+                      (unsigned int)(heap_caps_get_free_size(MALLOC_CAP_INTERNAL) / 1024));
+    }
+    else
+    {
+        Serial.printf("[ESP-NN S3] CANH BAO: Khong du DRAM noi cho scratchpad! Free DRAM: %u KB\n",
+                      (unsigned int)(heap_caps_get_free_size(MALLOC_CAP_INTERNAL) / 1024));
+    }
+}
+
+extern "C" int esp_nn_dram_ready(void)
+{
+    return g_nn_dram_ready_flag;
+}
+
+extern "C" uint8_t *esp_nn_get_worker_dram(int worker_id)
+{
+    return g_nn_worker_dram[(worker_id == 0) ? 0 : 1];
+}
+
+extern "C" int8_t *esp_nn_get_shared_filter_dram(void)
+{
+    return g_nn_shared_filter_dram;
+}
+
+extern "C" int32_t *esp_nn_get_shared_bias_dram(void)
+{
+    return g_nn_shared_bias_dram;
+}
+
+extern "C" int32_t *esp_nn_get_shared_shift_dram(void)
+{
+    return g_nn_shared_shift_dram;
+}
+
+extern "C" int32_t *esp_nn_get_shared_mult_dram(void)
+{
+    return g_nn_shared_mult_dram;
+}
+
+extern "C" void esp_nn_run_parallel(esp_nn_parallel_worker_fn_t fn, void *ctx, int32_t total_units, int32_t chunk_size)
+{
+    if (!fn || total_units <= 0)
+        return;
+    if (chunk_size <= 0)
+        chunk_size = 1;
+
+    if (!g_nn_dualcore_ready_flag || g_core0_busy_streaming || total_units <= chunk_size)
+    {
+        fn(1, 0, total_units, ctx);
+        return;
+    }
+
+    g_nn_job.fn = fn;
+    g_nn_job.ctx = ctx;
+    g_nn_job.next_unit = 0;
+    g_nn_job.total_units = total_units;
+    g_nn_job.chunk_size = chunk_size;
+    __atomic_store_n(&g_nn_helper_state, 1, __ATOMIC_RELEASE);
+
+    xSemaphoreGive(xNnHelperStartSem);
+
+    while (1)
+    {
+        int32_t start = __atomic_fetch_add(&g_nn_job.next_unit, chunk_size, __ATOMIC_RELAXED);
+        if (start >= total_units)
+            break;
+        int32_t end = start + chunk_size;
+        if (end > total_units)
+            end = total_units;
+        fn(1, start, end, ctx);
+    }
+
+    int32_t expected = 1;
+    if (!__atomic_compare_exchange_n(&g_nn_helper_state, &expected, 0, false,
+                                     __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
+    {
+        // Core 0 da nhan job -> cho Core 0 ket thuc chunk hien tai de khong tranh chap arena
+        xSemaphoreTake(xNnHelperDoneSem, portMAX_DELAY);
+    }
+}
 
 // ----- HÀM HỖ TRỢ TRUYỀN DỮ LIỆU VÀ MÃ HÓA SHA-256 -----
 static void compute_sha256_hex(const char *input, char *output_hex)
@@ -64,24 +265,25 @@ static bool send_all(int sock, const void *buf, size_t len)
 
 // ----- CẤP PHÁT BỘ NHỚ TENSOR ARENA VÀO 8MB OCTAL PSRAM -----
 // Edge Impulse khai báo ei_malloc, ei_calloc, ei_free là weak symbol (C++ linkage).
-// Ghi đè trực tiếp để Tensor Arena (640KB) được cấp phát vào PSRAM,
-// tránh hoàn toàn lỗi AllocateTensors() failed và không làm cạn kiệt DRAM nội.
+// Ghi đè trực tiếp để Tensor Arena (~3.1MB với ESP-NN S3) được cấp phát vào 8MB OPI PSRAM,
+// tránh hoàn toàn lỗi AllocateTensors() failed và không làm cạn kiệt DRAM nội (~320KB).
 void *ei_malloc(size_t size)
 {
     void *p = heap_caps_malloc(size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    if (!p)
+    if (!p && size <= 32768)
     {
-        p = malloc(size);
+        p = heap_caps_malloc(size, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
     }
     return p;
 }
 
 void *ei_calloc(size_t nitems, size_t size)
 {
+    size_t total = nitems * size;
     void *p = heap_caps_calloc(nitems, size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    if (!p)
+    if (!p && total <= 32768)
     {
-        p = calloc(nitems, size);
+        p = heap_caps_calloc(nitems, size, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
     }
     return p;
 }
@@ -93,19 +295,22 @@ void ei_free(void *ptr)
 
 // ----- CẤU HÌNH ĐỘ PHÂN GIẢI CAMERA & MÔ HÌNH AI -----
 
-// Độ phân giải ngõ vào mô hình Edge Impulse FOMO (128x128)
-#define AI_INPUT_W EI_CLASSIFIER_INPUT_WIDTH   // 128
-#define AI_INPUT_H EI_CLASSIFIER_INPUT_HEIGHT  // 128
-#define AI_INPUT_BUF_SIZE (AI_INPUT_W * AI_INPUT_H * 2) // 32,768 bytes
+// Độ phân giải ngõ vào mô hình Edge Impulse FOMO (FCN động: mặc định 256x256 -> lưới 32x32)
+#define AI_INPUT_W EI_CLASSIFIER_INPUT_WIDTH
+#define AI_INPUT_H EI_CLASSIFIER_INPUT_HEIGHT
+#define AI_RGB565_SIZE (AI_INPUT_W * AI_INPUT_H * 2)
 
-// Độ phân giải Camera OV2640 (96x96 hình vuông tỉ lệ 1:1)
-// Cảm biến chụp 96x96 lưu trong SRAM nội để đạt tốc độ cao và độ trễ thấp
-#define CAM_W 96
-#define CAM_H 96
-#define CAM_RGB565_SIZE (CAM_W * CAM_H * 2) // 18,432 bytes
+// Độ phân giải Camera hiển thị trên Web & cấp cho AI (320x320 hình vuông 1:1 sắc nét)
+// OV2640 chụp HVGA (480x320 RGB565) rồi cắt giữa (center-crop) ra đúng 320x320 gốc
+#define CAM_CAPTURE_W 480
+#define CAM_CAPTURE_H 320
+#define CAM_W 320
+#define CAM_H 320
+#define CAM_CROP_X ((CAM_CAPTURE_W - CAM_W) / 2) // 80 px mỗi bên
+#define CAM_RGB565_SIZE (CAM_W * CAM_H * 2)      // 204,800 bytes
 
-// Tỉ lệ scale tọa độ từ AI (128x128) sang Camera (96x96)
-static const float SCALE_AI_TO_CAM = (float)CAM_W / (float)AI_INPUT_W; // 0.75f
+// Tỉ lệ scale tọa độ từ AI (AI_INPUT_W x AI_INPUT_H) sang Camera hiển thị (320x320)
+static const float SCALE_AI_TO_CAM = (float)CAM_W / (float)AI_INPUT_W;
 
 // ----- CẤU HÌNH WiFi & SERVER -----
 
@@ -280,7 +485,7 @@ bool lcd_ok = false;
 #define HREF_GPIO_NUM 7
 #define PCLK_GPIO_NUM 13
 
-#define CONFIDENCE_THRESHOLD 0.60f
+#define CONFIDENCE_THRESHOLD 0.50f
 
 // ----- BIẾN TOÀN CỤC & BỘ ĐẾM -----
 
@@ -300,10 +505,10 @@ struct TrackedObject
 };
 
 #define MAX_TRACKED 40
-// Bán kính theo dõi đối tượng trong không gian 96x96: 32 pixels
-#define DIST_THRESHOLD 32.0f
-#define DIST_THRESHOLD_SQ (DIST_THRESHOLD * DIST_THRESHOLD) // 1024.0f
-#define MAX_DISAPPEARED 15
+// Bán kính theo dõi đối tượng trong không gian 320x320: 75 pixels
+#define DIST_THRESHOLD 75.0f
+#define DIST_THRESHOLD_SQ (DIST_THRESHOLD * DIST_THRESHOLD) // 5625.0f
+#define MAX_DISAPPEARED 5
 
 TrackedObject tracked_screws[MAX_TRACKED];
 int tracked_screws_count = 0;
@@ -323,16 +528,18 @@ struct DormantTrack
     uint32_t expire_ms;
 };
 #define MAX_DORMANT 40
-#define DORMANT_LIFETIME_MS 5000 // Giữ vết 5 giây khi vật thể bị che khuất tạm thời
-#define DORMANT_DIST_THRESHOLD 38.0f // Bán kính nhận diện lại đối tượng cũ
+#define DORMANT_LIFETIME_MS 5000      // Giữ vết 5 giây khi vật thể bị che khuất tạm thời
+#define DORMANT_DIST_THRESHOLD 95.0f  // Bán kính nhận diện lại đối tượng cũ trong không gian 320x320
 static DormantTrack dormant_tracks[MAX_DORMANT];
 static int dormant_count = 0;
 
-// Giao tiếp liên tác vụ (Core 1 <-> Core 0)
+// Giao tiếp liên tác vụ Zero-Copy Triple-Buffer (Camera Task <-> TCP Stream Task trên Core 0)
 SemaphoreHandle_t xFrameMutex = NULL;
 SemaphoreHandle_t xFrameReadySem = NULL;
 
-static uint8_t *shared_rgb_buf = NULL;
+static uint8_t *g_rgb_write_buf = NULL;  // Bộ đệm đang ghi bởi camera_stream_task (320x320 RGB565)
+static uint8_t *g_rgb_ready_buf = NULL;  // Hộp thư chia sẻ dưới xFrameMutex (hoán đổi con trỏ 0-copy)
+static uint8_t *g_rgb_encode_buf = NULL; // Bộ đệm đang nén JPEG bởi tcp_stream_task (320x320 RGB565)
 static bool shared_has_new_frame = false;
 static int shared_cs = 0, shared_cn = 0;
 static uint32_t shared_ts = 0, shared_tn = 0;
@@ -342,10 +549,10 @@ static float shared_fps = 0.0f;
 int current_epoch = 0;
 volatile bool reset_requested = false;
 
-// Đo lường FPS thực tế trên Core 1
+// Đo lường FPS thực tế của luồng Camera 320x320
 static float g_measured_fps = 0.0f;
 
-// ----- CẤU TRÚC GIAO TIẾP ASYNC AI & CAMERA TRÊN CORE 1 -----
+// ----- CẤU TRÚC GIAO TIẾP ASYNC AI (Core 1) & CAMERA (Core 0) -----
 
 struct Detection
 {
@@ -363,11 +570,10 @@ static SemaphoreHandle_t xAiMutex = NULL;
 static SemaphoreHandle_t xAiTriggerSem = NULL;
 static volatile bool g_ai_worker_busy = false;
 
-// Buffer trực tiếp cho Edge Impulse FOMO Model (<0.1ms DSP, không qua chuyển đổi float)
+// Buffer 320x320 RGB565 sạch truyền trực tiếp vào Edge Impulse FOMO DSP (~2-3ms, không qua float)
 extern "C" {
-    int8_t *g_fast_int8_input_buf = NULL;
+    uint8_t *g_fast_rgb565_input_buf = NULL;
 }
-static int8_t *rgb565_to_gray_lut = NULL;
 static volatile uint16_t g_latest_ai_time_ms = 0;
 static uint16_t shared_ai_time = 0;
 
@@ -390,27 +596,128 @@ struct __attribute__((packed)) StreamPacketHeader
     uint32_t jpg_len;    // Chiều dài dữ liệu JPEG đi kèm
 };
 
-// ----- HÀM UPSAMPLE & CHUYỂN ĐỔI TRỰC TIẾP SANG INT8 GRAYSCALE (<0.1ms trong IRAM) -----
+// ----- HÀM CẮT GIỮA (CENTER-CROP) HVGA 480x320 -> 320x320 RGB565 NGUYÊN BẢN -----
 
-void IRAM_ATTR upsample96to128_GrayI8(const uint16_t *src, int8_t *dst)
+static void centerCropTo320x320_RGB565(const uint8_t *src, int src_w, int src_h, uint8_t *dst)
 {
-    // Bảng LUT ánh xạ tọa độ 96x96 -> 128x128: src_idx = (idx * 96) / 128
-    static const uint8_t lut[128] = {
-        0, 0, 1, 2, 3, 3, 4, 5, 6, 6, 7, 8, 9, 9, 10, 11, 12, 12, 13, 14, 15, 15, 16, 17, 18, 18, 19, 20, 21, 21, 22, 23, 24, 24, 25, 26, 27, 27, 28, 29, 30, 30, 31, 32, 33, 33, 34, 35, 36, 36, 37, 38, 39, 39, 40, 41, 42, 42, 43, 44, 45, 45, 46, 47, 48, 48, 49, 50, 51, 51, 52, 53, 54, 54, 55, 56, 57, 57, 58, 59, 60, 60, 61, 62, 63, 63, 64, 65, 66, 66, 67, 68, 69, 69, 70, 71, 72, 72, 73, 74, 75, 75, 76, 77, 78, 78, 79, 80, 81, 81, 82, 83, 84, 84, 85, 86, 87, 87, 88, 89, 90, 90, 91, 92, 93, 93, 94, 95
-    };
-
-    if (rgb565_to_gray_lut)
+    if (src_w == CAM_W && src_h == CAM_H)
     {
-        for (int y = 0; y < 128; y++)
+        memcpy(dst, src, CAM_RGB565_SIZE);
+        return;
+    }
+
+    if (src_w >= CAM_W && src_h >= CAM_H)
+    {
+        const int crop_x = (src_w - CAM_W) / 2;
+        const int crop_y = (src_h - CAM_H) / 2;
+        const size_t src_stride = (size_t)src_w * 2;
+        const size_t dst_stride = (size_t)CAM_W * 2;
+        const uint8_t *src_row = src + ((size_t)crop_y * src_stride) + ((size_t)crop_x * 2);
+        uint8_t *dst_row = dst;
+
+        for (int y = 0; y < CAM_H; y++)
         {
-            const uint16_t *src_row = src + (lut[y] * 96);
-            int8_t *dst_row = dst + (y * 128);
-            for (int x = 0; x < 128; x++)
+            memcpy(dst_row, src_row, dst_stride);
+            src_row += src_stride;
+            dst_row += dst_stride;
+        }
+    }
+    else
+    {
+        // Fallback nếu cảm biến trả kích thước nhỏ hơn 320x320 (tránh đọc vượt bộ đệm)
+        const uint16_t *src16 = (const uint16_t *)src;
+        uint16_t *dst16 = (uint16_t *)dst;
+        for (int y = 0; y < CAM_H; y++)
+        {
+            int sy = (y * src_h) / CAM_H;
+            const uint16_t *srow = src16 + (sy * src_w);
+            uint16_t *drow = dst16 + (y * CAM_W);
+            for (int x = 0; x < CAM_W; x++)
             {
-                dst_row[x] = rgb565_to_gray_lut[src_row[lut[x]]];
+                drow[x] = srow[(x * src_w) / CAM_W];
             }
         }
     }
+}
+
+// ----- HÀM SCALE NHANH 320x320 RGB565 -> AI_INPUT_W x AI_INPUT_H RGB565 (BILINEAR CHỐNG RĂNG CƯA TRONG DRAM, ~3ms) -----
+
+static void IRAM_ATTR resize320ToAI_RGB565(const uint8_t *src, uint8_t *dst)
+{
+#if (AI_INPUT_W == CAM_W) && (AI_INPUT_H == CAM_H)
+    memcpy(dst, src, CAM_RGB565_SIZE);
+#else
+    static bool lut_init = false;
+    static uint16_t x0_lut[AI_INPUT_W];
+    static uint8_t  xf_lut[AI_INPUT_W]; // 0..16 fixed-point weight
+    static uint16_t y0_lut[AI_INPUT_H];
+    static uint8_t  yf_lut[AI_INPUT_H];
+    if (!lut_init)
+    {
+        for (int x = 0; x < AI_INPUT_W; x++)
+        {
+            uint32_t fx = ((uint32_t)x * (CAM_W - 1) * 16U) / (AI_INPUT_W - 1);
+            x0_lut[x] = (uint16_t)(fx >> 4);
+            xf_lut[x] = (uint8_t)(fx & 15U);
+            if (x0_lut[x] >= CAM_W - 1) { x0_lut[x] = CAM_W - 2; xf_lut[x] = 16; }
+        }
+        for (int y = 0; y < AI_INPUT_H; y++)
+        {
+            uint32_t fy = ((uint32_t)y * (CAM_H - 1) * 16U) / (AI_INPUT_H - 1);
+            y0_lut[y] = (uint16_t)(fy >> 4);
+            yf_lut[y] = (uint8_t)(fy & 15U);
+            if (y0_lut[y] >= CAM_H - 1) { y0_lut[y] = CAM_H - 2; yf_lut[y] = 16; }
+        }
+        lut_init = true;
+    }
+
+    const uint8_t *src8 = src;
+    uint8_t *dst8 = dst;
+    uint8_t row0[CAM_W * 2];
+    uint8_t row1[CAM_W * 2];
+    uint8_t out_row[AI_INPUT_W * 2];
+    int cached_y0 = -1;
+
+    for (int y = 0; y < AI_INPUT_H; y++)
+    {
+        int y0 = y0_lut[y];
+        uint32_t wy1 = yf_lut[y];
+        uint32_t wy0 = 16U - wy1;
+        if (y0 != cached_y0)
+        {
+            memcpy(row0, src8 + (size_t)y0 * CAM_W * 2, CAM_W * 2);
+            memcpy(row1, src8 + (size_t)(y0 + 1) * CAM_W * 2, CAM_W * 2);
+            cached_y0 = y0;
+        }
+
+        uint8_t *op = out_row;
+        for (int x = 0; x < AI_INPUT_W; x++)
+        {
+            int idx = x0_lut[x] * 2;
+            uint32_t wx1 = xf_lut[x];
+            uint32_t wx0 = 16U - wx1;
+            uint32_t w00 = wx0 * wy0, w01 = wx1 * wy0, w10 = wx0 * wy1, w11 = wx1 * wy1;
+
+            uint8_t a0 = row0[idx],     a1 = row0[idx + 1];
+            uint8_t b0 = row0[idx + 2], b1 = row0[idx + 3];
+            uint8_t c0 = row1[idx],     c1 = row1[idx + 1];
+            uint8_t d0 = row1[idx + 2], d1 = row1[idx + 3];
+
+            uint32_t r = ((a0 >> 3) * w00 + (b0 >> 3) * w01 + (c0 >> 3) * w10 + (d0 >> 3) * w11 + 128U) >> 8;
+            uint32_t g00 = ((a0 & 7) << 3) | (a1 >> 5);
+            uint32_t g01 = ((b0 & 7) << 3) | (b1 >> 5);
+            uint32_t g10 = ((c0 & 7) << 3) | (c1 >> 5);
+            uint32_t g11 = ((d0 & 7) << 3) | (d1 >> 5);
+            uint32_t g = (g00 * w00 + g01 * w01 + g10 * w10 + g11 * w11 + 128U) >> 8;
+            uint32_t b = ((a1 & 31) * w00 + (b1 & 31) * w01 + (c1 & 31) * w10 + (d1 & 31) * w11 + 128U) >> 8;
+
+            op[0] = (uint8_t)((r << 3) | (g >> 3));
+            op[1] = (uint8_t)(((g & 7) << 5) | b);
+            op += 2;
+        }
+        memcpy(dst8 + (size_t)y * AI_INPUT_W * 2, out_row, AI_INPUT_W * 2);
+    }
+#endif
 }
 
 // ----- HÀM RESET BỘ ĐẾM -----
@@ -511,18 +818,31 @@ void lcd_task(void *pvParameters)
     }
 }
 
-// ----- VẼ BOUNDING BOX TRÊN KHUNG HÌNH CAMERA (240x240) -----
+// ----- VẼ BOUNDING BOX TRÊN KHUNG HÌNH CAMERA (320x320) -----
 
 void IRAM_ATTR drawRectangle(uint8_t *img_data, int img_width, int img_height,
                              int x, int y, int width, int height,
                              uint8_t r, uint8_t g, uint8_t b)
 {
+    // Đảm bảo khung hiển thị tối thiểu 20x20 px trên ảnh 320x320 để dễ quan sát FOMO cell 8x8
+    const int min_box = 20;
+    if (width < min_box)
+    {
+        x -= (min_box - width) / 2;
+        width = min_box;
+    }
+    if (height < min_box)
+    {
+        y -= (min_box - height) / 2;
+        height = min_box;
+    }
+
     int x1 = max(0, x);
     int y1 = max(0, y);
     int x2 = min(img_width - 1, x + width);
     int y2 = min(img_height - 1, y + height);
 
-    int thickness = 2;
+    int thickness = 3;
     uint16_t color = ((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3);
     color = (color >> 8) | (color << 8); // Chuyển đổi Endian khớp camera
 
@@ -811,30 +1131,41 @@ void processTrackingDetections(const Detection *dets, int det_cnt)
     tracked_nuts_count = new_nuts_count;
 }
 
-// ----- TRÍCH XUẤT ĐẶC TRƯNG TỪ ai_input_buf (128x128) CHO FOMO -----
+// ----- TRÍCH XUẤT ĐẶC TRƯNG FALLBACK TỪ g_fast_rgb565_input_buf (320x320 RGB) CHO FOMO -----
+// Lưu ý: Bình thường extract_image_features_quantized() đọc trực tiếp g_fast_rgb565_input_buf (~2-3ms)
+// mà không cần gọi callback float này. Hàm này giữ làm đường dự phòng chuẩn xác RGB888.
 
 static int IRAM_ATTR raw_feature_get_data(size_t offset, size_t length, float *out_ptr)
 {
-    if (!g_fast_int8_input_buf || !out_ptr)
+    if (!g_fast_rgb565_input_buf || !out_ptr)
     {
         return -1;
     }
 
+    const uint8_t *src = g_fast_rgb565_input_buf + (offset * 2);
     for (size_t i = 0; i < length; i++)
     {
-        uint8_t val = (uint8_t)(g_fast_int8_input_buf[offset + i] + 128);
-        out_ptr[i] = (float)((val << 16) | (val << 8) | val);
+        uint8_t b0 = src[0];
+        uint8_t b1 = src[1];
+        src += 2;
+        uint32_t r = (b0 & 0xF8) | (b0 >> 5);
+        uint32_t g6 = ((b0 & 0x07) << 3) | (b1 >> 5);
+        uint32_t g = (g6 << 2) | (g6 >> 4);
+        uint32_t b5 = b1 & 0x1F;
+        uint32_t b = (b5 << 3) | (b5 >> 2);
+        out_ptr[i] = (float)((r << 16) | (g << 8) | b);
     }
     return 0;
 }
 
-// ----- TASK AI WORKER BẤT ĐỒNG BỘ (Core 1, Priority 2) -----
+// ----- TASK AI WORKER BẤT ĐỒNG BỘ (ĐỘC QUYỀN 100% CORE 1, Priority 2) -----
 
 void ai_worker_task(void *pvParameters)
 {
     signal_t signal;
-    signal.total_length = AI_INPUT_W * AI_INPUT_H; // 128 * 128 = 16,384 pixels
+    signal.total_length = AI_INPUT_W * AI_INPUT_H; // Ví dụ 256 * 256 = 65,536 pixels
     signal.get_data = &raw_feature_get_data;
+    bool first_inference = true;
 
     while (1)
     {
@@ -844,15 +1175,32 @@ void ai_worker_task(void *pvParameters)
             ei_impulse_result_t result = {0};
             EI_IMPULSE_ERROR res = run_classifier(&signal, &result, false);
             uint32_t t_total = millis() - t_start;
-            g_latest_ai_time_ms = (uint16_t)t_total;
 
-            static uint32_t last_ai_log = 0;
-            if (millis() - last_ai_log >= 1000)
+            // Lần chạy đầu tiên bao gồm cấp phát Persistent Arena + AllocateTensors (~80ms)
+            if (first_inference)
             {
-                last_ai_log = millis();
-                Serial.printf("[AI Timing] Tong thoi gian xu ly: %u ms (DSP: %d ms, NN: %d ms) - < 500ms: %s\n",
-                              t_total, result.timing.dsp, result.timing.classification,
-                              t_total < 500 ? "DAT" : "CHUA DAT");
+                first_inference = false;
+                uint32_t steady_est = (uint32_t)(result.timing.dsp + result.timing.classification + result.timing.postprocessing);
+                g_latest_ai_time_ms = (uint16_t)steady_est;
+                Serial.printf("[AI Init] Lan dau: %u ms (DSP: %d ms, NN: %d ms, Post: %d ms) | res=%d | Free PSRAM: %u KB | Free DRAM: %u KB\n",
+                              t_total, result.timing.dsp, result.timing.classification, result.timing.postprocessing,
+                              (int)res,
+                              (unsigned int)(ESP.getFreePsram() / 1024),
+                              (unsigned int)(heap_caps_get_free_size(MALLOC_CAP_INTERNAL) / 1024));
+            }
+            else
+            {
+                g_latest_ai_time_ms = (uint16_t)t_total;
+                static uint32_t last_ai_log = 0;
+                if (millis() - last_ai_log >= 2000)
+                {
+                    last_ai_log = millis();
+                    Serial.printf("[AI Timing] Tong: %u ms (DSP: %d ms, NN: %d ms, Post: %d ms) - < 500ms: %s | Free PSRAM: %u KB | Free DRAM: %u KB\n",
+                                  t_total, result.timing.dsp, result.timing.classification, result.timing.postprocessing,
+                                  t_total < 500 ? "DAT" : "CHUA DAT",
+                                  (unsigned int)(ESP.getFreePsram() / 1024),
+                                  (unsigned int)(heap_caps_get_free_size(MALLOC_CAP_INTERNAL) / 1024));
+                }
             }
 
             if (res == EI_IMPULSE_OK)
@@ -866,13 +1214,14 @@ void ai_worker_task(void *pvParameters)
                     Serial.printf("[AI Tracker] Cảnh báo: Số đối tượng (%d) vượt quá MAX_DETECTIONS (%d)!\n",
                                   (int)result.bounding_boxes_count, MAX_DETECTIONS);
                 }
+
                 for (size_t ix = 0; ix < result.bounding_boxes_count && det_cnt < MAX_DETECTIONS; ix++)
                 {
                     auto bb = result.bounding_boxes[ix];
                     if (bb.value < CONFIDENCE_THRESHOLD)
                         continue;
 
-                    // Chuyển đổi tọa độ từ không gian AI 128x128 sang không gian Camera 240x240
+                    // Tọa độ trong không gian 320x320 (SCALE_AI_TO_CAM = 1.0f)
                     float cx = (bb.x + bb.width / 2.0f) * SCALE_AI_TO_CAM;
                     float cy = (bb.y + bb.height / 2.0f) * SCALE_AI_TO_CAM;
 
@@ -904,13 +1253,21 @@ void ai_worker_task(void *pvParameters)
                     xSemaphoreGive(xAiMutex);
                 }
             }
+            else
+            {
+                Serial.printf("[AI Worker] Lỗi suy luận run_classifier: %d | Free PSRAM: %u B\n",
+                              (int)res, (unsigned int)ESP.getFreePsram());
+            }
 
+            // Nhường 1 tick cho IDLE1 reset Task Watchdog rồi mới mở cờ sẵn sàng nhận khung hình mới
+            vTaskDelay(1);
+            __sync_synchronize();
             g_ai_worker_busy = false;
         }
     }
 }
 
-// ----- TASK CAMERA & STREAM MASTER (Core 1, Priority 3 - ĐẠT >= 30 FPS) -----
+// ----- TASK CAMERA & STREAM MASTER (Core 0, Priority 3 - 320x320 RGB565 MƯỢT MÀ) -----
 
 void camera_stream_task(void *pvParameters)
 {
@@ -928,19 +1285,29 @@ void camera_stream_task(void *pvParameters)
         camera_fb_t *live_fb = esp_camera_fb_get();
         if (!live_fb)
         {
-            taskYIELD();
+            vTaskDelay(pdMS_TO_TICKS(5));
             continue;
         }
 
-        // 1. Nếu AI Worker rảnh, downsample và chuyển đổi trực tiếp sang int8 grayscale siêu tốc (<0.1ms)
-        if (!g_ai_worker_busy && g_fast_int8_input_buf)
+        // 1. Cắt giữa HVGA (480x320) -> đúng 320x320 RGB565 nguyên bản vào g_rgb_write_buf
+        if (g_rgb_write_buf && live_fb->len >= (size_t)(live_fb->width * live_fb->height * 2))
         {
-            upsample96to128_GrayI8((const uint16_t *)live_fb->buf, g_fast_int8_input_buf);
+            centerCropTo320x320_RGB565(live_fb->buf, live_fb->width, live_fb->height, g_rgb_write_buf);
+        }
+
+        // Trả buffer phần cứng camera ngay lập tức để tránh đầy hàng đợi DMA
+        esp_camera_fb_return(live_fb);
+
+        // 2. Nếu AI Worker trên Core 1 đang rảnh, scale ảnh sạch 320x320 -> AI_INPUT_W x AI_INPUT_H cho AI
+        if (!g_ai_worker_busy && g_fast_rgb565_input_buf && g_rgb_write_buf)
+        {
+            resize320ToAI_RGB565(g_rgb_write_buf, g_fast_rgb565_input_buf);
+            __sync_synchronize();
             g_ai_worker_busy = true;
             xSemaphoreGive(xAiTriggerSem);
         }
 
-        // 2. Cập nhật Tracker ngay khi AI có kết quả mới
+        // 3. Cập nhật Tracker ngay khi AI có kết quả mới
         if (g_has_new_detections)
         {
             Detection local_dets[MAX_DETECTIONS];
@@ -960,30 +1327,33 @@ void camera_stream_task(void *pvParameters)
             }
         }
 
-        // 3. Vẽ Bounding Box trên khung hình 240x240 mượt mà ở 30 FPS
-        for (int i = 0; i < tracked_screws_count; i++)
+        // 4. Vẽ Bounding Box sắc nét trên khung hình 320x320 RGB565
+        if (g_rgb_write_buf)
         {
-            if (tracked_screws[i].disappeared <= 2 && tracked_screws[i].rw > 0 && tracked_screws[i].rh > 0)
+            for (int i = 0; i < tracked_screws_count; i++)
             {
-                drawRectangle((uint8_t *)live_fb->buf, live_fb->width, live_fb->height,
-                              tracked_screws[i].rx, tracked_screws[i].ry,
-                              tracked_screws[i].rw, tracked_screws[i].rh,
-                              255, 0, 0); // Đỏ cho Screws
+                if (tracked_screws[i].disappeared <= 1 && tracked_screws[i].rw > 0 && tracked_screws[i].rh > 0)
+                {
+                    drawRectangle(g_rgb_write_buf, CAM_W, CAM_H,
+                                  tracked_screws[i].rx, tracked_screws[i].ry,
+                                  tracked_screws[i].rw, tracked_screws[i].rh,
+                                  255, 0, 0); // Đỏ cho Screws
+                }
+            }
+
+            for (int i = 0; i < tracked_nuts_count; i++)
+            {
+                if (tracked_nuts[i].disappeared <= 1 && tracked_nuts[i].rw > 0 && tracked_nuts[i].rh > 0)
+                {
+                    drawRectangle(g_rgb_write_buf, CAM_W, CAM_H,
+                                  tracked_nuts[i].rx, tracked_nuts[i].ry,
+                                  tracked_nuts[i].rw, tracked_nuts[i].rh,
+                                  0, 255, 0); // Xanh lá cho Nuts
+                }
             }
         }
 
-        for (int i = 0; i < tracked_nuts_count; i++)
-        {
-            if (tracked_nuts[i].disappeared <= 2 && tracked_nuts[i].rw > 0 && tracked_nuts[i].rh > 0)
-            {
-                drawRectangle((uint8_t *)live_fb->buf, live_fb->width, live_fb->height,
-                              tracked_nuts[i].rx, tracked_nuts[i].ry,
-                              tracked_nuts[i].rw, tracked_nuts[i].rh,
-                              0, 255, 0); // Xanh lá cho Nuts
-            }
-        }
-
-        // 4. Đo FPS thực tế tại cảm biến camera
+        // 5. Đo FPS thực tế của khung hình 320x320
         frame_counter++;
         uint32_t now_ms = millis();
         if (now_ms - last_fps_time >= 1000)
@@ -991,14 +1361,18 @@ void camera_stream_task(void *pvParameters)
             g_measured_fps = (frame_counter * 1000.0f) / (now_ms - last_fps_time);
             frame_counter = 0;
             last_fps_time = now_ms;
-            Serial.printf("[FPS] %.1f | Screws: %d (cur %d) | Nuts: %d (cur %d)\n",
-                          g_measured_fps, total_screw, currentScrew, total_nuts, currentNuts);
+            Serial.printf("[FPS] %.1f (320x320) | AI: %u ms | Screws: %u (cur %d) | Nuts: %u (cur %d)\n",
+                          g_measured_fps, (unsigned int)g_latest_ai_time_ms,
+                          (unsigned int)total_screw, currentScrew, (unsigned int)total_nuts, currentNuts);
         }
 
-        // 5. Chuyển giao dữ liệu RGB565 sang Core 0 truyền TCP (chờ tối đa 5ms)
-        if (shared_rgb_buf && xSemaphoreTake(xFrameMutex, pdMS_TO_TICKS(5)) == pdTRUE)
+        // 6. Hoán đổi con trỏ Zero-Copy sang TCP Stream Task (không memcpy 204KB dưới mutex!)
+        if (g_rgb_write_buf && xSemaphoreTake(xFrameMutex, pdMS_TO_TICKS(5)) == pdTRUE)
         {
-            memcpy(shared_rgb_buf, live_fb->buf, CAM_RGB565_SIZE);
+            uint8_t *tmp = g_rgb_ready_buf;
+            g_rgb_ready_buf = g_rgb_write_buf;
+            g_rgb_write_buf = tmp;
+
             shared_cs = currentScrew;
             shared_cn = currentNuts;
             shared_ts = total_screw;
@@ -1007,26 +1381,30 @@ void camera_stream_task(void *pvParameters)
             shared_fps = g_measured_fps;
             shared_ai_time = g_latest_ai_time_ms;
             shared_has_new_frame = true;
+            g_frame_waiting_for_tx = true;
 
             xSemaphoreGive(xFrameMutex);
             xSemaphoreGive(xFrameReadySem);
         }
 
-        esp_camera_fb_return(live_fb);
-        // Điều tiết nhịp khung hình ổn định hướng tới mục tiêu 20-30 FPS (Chu kỳ tối thiểu ~33ms)
+        // Điều tiết nhịp ~10 FPS để luồng Web 320x320 mượt mà, nhường băng thông PSRAM & Core 0 cho AI & IDLE0
         static uint32_t last_camera_tick = 0;
         uint32_t now_tick = millis();
         if (last_camera_tick != 0)
         {
             uint32_t elapsed = now_tick - last_camera_tick;
-            if (elapsed < 33) // 33ms tương đương 30.3 FPS tối đa
+            if (elapsed < 95) // ~10.5 FPS ổn định
             {
-                vTaskDelay(pdMS_TO_TICKS(33 - elapsed));
+                vTaskDelay(pdMS_TO_TICKS(95 - elapsed));
             }
             else
             {
-                taskYIELD();
+                vTaskDelay(pdMS_TO_TICKS(10));
             }
+        }
+        else
+        {
+            vTaskDelay(pdMS_TO_TICKS(10));
         }
         last_camera_tick = millis();
     }
@@ -1034,7 +1412,7 @@ void camera_stream_task(void *pvParameters)
 
 // ----- TASK STREAMING CAO TỐC QUA TCP (Core 0, Priority 2) -----
 
-#define TCP_TX_BUF_SIZE (sizeof(StreamPacketHeader) + 32768)
+#define TCP_TX_BUF_SIZE (sizeof(StreamPacketHeader) + 65536)
 
 static bool send_all(int sock, const uint8_t *data, size_t total_len)
 {
@@ -1050,9 +1428,9 @@ static bool send_all(int sock, const uint8_t *data, size_t total_len)
         }
         else if (ret < 0)
         {
-            if ((errno == EAGAIN || errno == EWOULDBLOCK) && ++retries <= 3)
+            if ((errno == EAGAIN || errno == EWOULDBLOCK) && ++retries <= 15)
             {
-                vTaskDelay(pdMS_TO_TICKS(2));
+                vTaskDelay(pdMS_TO_TICKS(10));
                 continue;
             }
             return false;
@@ -1067,21 +1445,19 @@ static bool send_all(int sock, const uint8_t *data, size_t total_len)
 
 void tcp_stream_task(void *pvParameters)
 {
-    // Cấp phát buffer truyền và buffer ảnh an toàn trong PSRAM/DRAM
+    // Cấp phát buffer truyền JPEG 64KB trong PSRAM (g_rgb_encode_buf đã cấp phát tĩnh ở setup())
     uint8_t *tcp_tx_buf = (uint8_t *)ps_malloc(TCP_TX_BUF_SIZE);
-    if (!tcp_tx_buf) tcp_tx_buf = (uint8_t *)malloc(TCP_TX_BUF_SIZE);
-    uint8_t *local_rgb_buf = (uint8_t *)ps_malloc(CAM_RGB565_SIZE);
-    if (!local_rgb_buf) local_rgb_buf = (uint8_t *)heap_caps_malloc(CAM_RGB565_SIZE, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
 
-    Serial.printf("[TCP Stream Task] Khởi động trên Core %d | tx_buf: %s | rgb_buf: %s | Free DRAM: %d B\n",
+    Serial.printf("[TCP Stream Task] Khởi động trên Core %d | tx_buf: %s | encode_buf: %s | Free DRAM: %d B | Free PSRAM: %d KB\n",
                   xPortGetCoreID(),
                   tcp_tx_buf ? "OK" : "NULL",
-                  local_rgb_buf ? "OK" : "NULL",
-                  (int)heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
+                  g_rgb_encode_buf ? "OK" : "NULL",
+                  (int)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+                  (int)(ESP.getFreePsram() / 1024));
 
-    if (!tcp_tx_buf || !local_rgb_buf)
+    if (!tcp_tx_buf || !g_rgb_encode_buf)
     {
-        Serial.println("[TCP Stream] ERR: Không đủ bộ nhớ cho bộ đệm stream!");
+        Serial.println("[TCP Stream] ERR: Không đủ bộ nhớ PSRAM cho bộ đệm stream 320x320!");
         vTaskDelete(NULL);
         return;
     }
@@ -1096,8 +1472,11 @@ void tcp_stream_task(void *pvParameters)
 
     while (1)
     {
+        if (g_frame_waiting_for_tx)
+            g_tcp_wants_core0 = true;
         if (xSemaphoreTake(xFrameReadySem, pdMS_TO_TICKS(50)) == pdTRUE)
         {
+            g_tcp_wants_core0 = false;
             if (WiFi.status() != WL_CONNECTED)
             {
                 if (stream_sock >= 0)
@@ -1122,11 +1501,15 @@ void tcp_stream_task(void *pvParameters)
             uint16_t ai_time = 0;
             bool got_frame = false;
 
+            // Hoán đổi con trỏ Zero-Copy (0 byte memcpy!)
             if (xSemaphoreTake(xFrameMutex, pdMS_TO_TICKS(10)) == pdTRUE)
             {
-                if (shared_has_new_frame && shared_rgb_buf)
+                if (shared_has_new_frame && g_rgb_ready_buf)
                 {
-                    memcpy(local_rgb_buf, shared_rgb_buf, CAM_RGB565_SIZE);
+                    uint8_t *tmp = g_rgb_encode_buf;
+                    g_rgb_encode_buf = g_rgb_ready_buf;
+                    g_rgb_ready_buf = tmp;
+
                     cs = shared_cs;
                     cn = shared_cn;
                     ts = shared_ts;
@@ -1135,6 +1518,7 @@ void tcp_stream_task(void *pvParameters)
                     fps_val = shared_fps;
                     ai_time = shared_ai_time;
                     shared_has_new_frame = false;
+                    g_frame_waiting_for_tx = false;
                     got_frame = true;
                 }
                 xSemaphoreGive(xFrameMutex);
@@ -1179,12 +1563,15 @@ void tcp_stream_task(void *pvParameters)
                         setsockopt(new_sock, IPPROTO_TCP, TCP_NODELAY, &flag, sizeof(flag));
 
                         struct timeval tv;
-                        tv.tv_sec = 0;
-                        tv.tv_usec = 250000; // 250ms timeout tránh nghẽn luồng
+                        tv.tv_sec = 2;
+                        tv.tv_usec = 0; // 2s timeout chịu được jitter WiFi mà không rớt socket TCP
                         setsockopt(new_sock, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
                         setsockopt(new_sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
 
-                        int sndbuf = 32768;
+                        int keepalive = 1;
+                        setsockopt(new_sock, SOL_SOCKET, SO_KEEPALIVE, &keepalive, sizeof(keepalive));
+
+                        int sndbuf = 65536;
                         setsockopt(new_sock, SOL_SOCKET, SO_SNDBUF, &sndbuf, sizeof(sndbuf));
 
                         struct sockaddr_in serv_addr;
@@ -1198,7 +1585,7 @@ void tcp_stream_task(void *pvParameters)
                             stream_sock = new_sock;
                             connect_fail_count = 0;
                             discovered_server_ip = target_ip;
-                            Serial.println("[TCP Stream] Kết nối Server THÀNH CÔNG! Bắt đầu truyền hình ảnh cao tốc 20-24 FPS...");
+                            Serial.println("[TCP Stream] Kết nối Server THÀNH CÔNG! Bắt đầu truyền luồng 320x320 sắc nét...");
 
 #ifdef TCP_STREAM_TOKEN
                             if (strlen(TCP_STREAM_TOKEN) > 0)
@@ -1294,11 +1681,15 @@ void tcp_stream_task(void *pvParameters)
             uint8_t *dest_jpg_ptr = tcp_tx_buf + sizeof(StreamPacketHeader);
             size_t max_jpg_space = TCP_TX_BUF_SIZE - sizeof(StreamPacketHeader);
 
-            // Nén JPEG Màu tự nhiên (RGB565) chất lượng 20
-            bool enc_ok = fast_fmt2jpg_into_buffer(local_rgb_buf, CAM_RGB565_SIZE, CAM_W, CAM_H, PIXFORMAT_RGB565, 20, dest_jpg_ptr, max_jpg_space, &jpg_len);
-            if (enc_ok && jpg_len > 1400)
+            // Báo Core 1 biết Core 0 đang nén/gửi JPEG để không dispatch sang Core 0 gây stall chờ semaphore
+            g_core0_busy_streaming = true;
+            __sync_synchronize();
+
+            // Nén JPEG Màu tự nhiên 320x320 (RGB565) chất lượng 35 (sắc nét ~8-14KB, nén 1 lần duy nhất)
+            bool enc_ok = fast_fmt2jpg_into_buffer(g_rgb_encode_buf, CAM_RGB565_SIZE, CAM_W, CAM_H, PIXFORMAT_RGB565, 35, dest_jpg_ptr, max_jpg_space, &jpg_len);
+            if (!enc_ok || jpg_len > 32000)
             {
-                fast_fmt2jpg_into_buffer(local_rgb_buf, CAM_RGB565_SIZE, CAM_W, CAM_H, PIXFORMAT_RGB565, 14, dest_jpg_ptr, max_jpg_space, &jpg_len);
+                enc_ok = fast_fmt2jpg_into_buffer(g_rgb_encode_buf, CAM_RGB565_SIZE, CAM_W, CAM_H, PIXFORMAT_RGB565, 20, dest_jpg_ptr, max_jpg_space, &jpg_len);
             }
 
             if (enc_ok && jpg_len > 0)
@@ -1341,6 +1732,9 @@ void tcp_stream_task(void *pvParameters)
                     stream_sock = -1;
                 }
             }
+
+            g_core0_busy_streaming = false;
+            __sync_synchronize();
 
             // Đọc lệnh Reset từ Server phi phong bế với bộ đệm tích lũy đầy đủ 4 bytes
             static uint8_t reset_rx_buf[4];
@@ -1397,10 +1791,12 @@ void tcp_stream_task(void *pvParameters)
                     }
                 }
             }
+            // Luôn nhường Core 0 tối thiểu 65ms sau mỗi khung hình (~6-7 FPS mượt mà trên Web) để IDLE0 reset Watchdog & AI_Helper_C0 tăng tốc suy luận < 500ms!
+            vTaskDelay(pdMS_TO_TICKS(65));
         }
         else
         {
-            taskYIELD();
+            vTaskDelay(pdMS_TO_TICKS(5));
         }
     }
 }
@@ -1431,16 +1827,16 @@ bool initCamera()
     config.xclk_freq_hz = 20000000; // 20 MHz XCLK cho cảm biến OV2640
 
     config.pixel_format = PIXFORMAT_RGB565;
-    config.frame_size = FRAMESIZE_96X96; // 96x96 hình vuông 1:1 siêu tốc (mục tiêu 20-30 FPS)
+    config.frame_size = FRAMESIZE_HVGA;        // 480x320 gốc -> Center-Crop đúng 320x320 sắc nét 1:1
     config.jpeg_quality = 12;
-    config.fb_count = 2; // Double buffering
-    config.grab_mode = CAMERA_GRAB_WHEN_EMPTY; // Luôn lấy khung hình mới nhất
-    config.fb_location = CAMERA_FB_IN_DRAM; // 18KB lưu trực tiếp trong SRAM nội (0 độ trễ, không xung đột PSRAM)
+    config.fb_count = 2;                       // Double buffering trong 8MB OPI PSRAM (~600KB)
+    config.grab_mode = CAMERA_GRAB_LATEST;     // Luôn lấy khung hình mới nhất, không tồn đọng độ trễ
+    config.fb_location = CAMERA_FB_IN_PSRAM;   // Lưu framebuffer trong PSRAM, dành trọn SRAM nội cho DMA & WiFi
 
     esp_err_t err = esp_camera_init(&config);
     if (err != ESP_OK)
     {
-        Serial.printf("[Camera] Khởi tạo FRAMESIZE_96X96 thất bại (0x%x), đang giải phóng và thử lại...\n", err);
+        Serial.printf("[Camera] Khởi tạo FRAMESIZE_HVGA (480x320) thất bại (0x%x), đang giải phóng và thử lại...\n", err);
         esp_camera_deinit();
         delay(200);
         err = esp_camera_init(&config);
@@ -1450,16 +1846,17 @@ bool initCamera()
         }
     }
 
-    // Tinh chỉnh phần cứng cảm biến OV2640 cho chất lượng hiển thị sắc nét nhất
+    // Tinh chỉnh phần cứng cảm biến OV2640 cho hình ảnh 320x320 sắc nét & tốc độ ~10 FPS ổn định
     sensor_t *s = esp_camera_sensor_get();
     if (s != NULL)
     {
+        // Tinh chỉnh CLKRC (Bank 1, reg 0x11) clk_div=4 (8MHz) giúp OV2640 SVGA/HVGA đạt ~10 FPS
+        // mà không gây nghẽn DMA hay tranh chấp băng thông PSRAM với mô hình AI trên Core 1
+        s->set_reg(s, 0x111, 0x3F, 4);
         s->set_brightness(s, 1);    // Tăng sáng (+1)
-        s->set_contrast(s, 1);      // Tăng tương phản (+2) tách rõ các rãnh ren ốc
+        s->set_contrast(s, 1);      // Tăng tương phản (+1) tách rõ các rãnh ren ốc
         s->set_saturation(s, 2);    // Tăng độ bão hòa màu sắc tươi sáng (+2)
         s->set_special_effect(s, 0);// 0: Màu tự nhiên (RGB Color), không đen trắng
-        s->set_sharpness(s, 2);     // Sắc nét tối đa (+2)
-        s->set_denoise(s, 1);       // Bộ lọc khử nhiễu cảm biến
         s->set_whitebal(s, 1);      // Tự động cân bằng trắng
         s->set_awb_gain(s, 1);      // Tự động điều chỉnh Gain AWB
         s->set_wb_mode(s, 0);       // Chế độ AWB tự động
@@ -1558,14 +1955,13 @@ void setup()
     Serial.begin(115200);
     delay(500);
 
-    // 1. Kiểm tra phần cứng PSRAM bắt buộc cho Edge Impulse FOMO Model
+    // 1. Kiểm tra phần cứng PSRAM bắt buộc cho Edge Impulse FOMO 320x320 RGB Model + ESP-NN S3
     if (!psramInit() || !psramFound())
     {
         Serial.println("\n=======================================================");
         Serial.println("[LỖI FATAL] Không tìm thấy PSRAM trên ESP32-S3!");
-        Serial.println("[LỖI FATAL] Mô hình AI FOMO yêu cầu Tensor Arena 655.360 bytes (~640KB).");
-        Serial.println("[LỖI FATAL] SRAM nội của ESP32-S3 (~320KB) không đủ để chạy mô hình.");
-        Serial.println("[LỖI FATAL] Vui lòng sử dụng ESP32-S3 phiên bản có Octal PSRAM (N8R8 / N16R8)!");
+        Serial.println("[LỖI FATAL] Mô hình FOMO 320x320 RGB + ESP-NN S3 yêu cầu ~3.1MB Tensor Arena + bộ đệm camera.");
+        Serial.println("[LỖI FATAL] Vui lòng sử dụng ESP32-S3 phiên bản có 8MB Octal PSRAM (N8R8 / N16R8)!");
         Serial.println("=======================================================\n");
         while (1)
         {
@@ -1575,65 +1971,37 @@ void setup()
 
     size_t total_psram = ESP.getPsramSize();
     size_t free_psram = ESP.getFreePsram();
-    Serial.printf("[Hệ thống] Đã tìm thấy PSRAM: Tổng %u bytes (%.1f MB), Còn trống %u bytes\n",
-                  total_psram, total_psram / (1024.0f * 1024.0f), free_psram);
+    const size_t expected_arena = (size_t)EI_CLASSIFIER_TFLITE_LARGEST_ARENA_SIZE + (size_t)EI_TFLITE_ESP_NN_ARENA_EXTRA;
+    const size_t min_required_psram = expected_arena + (CAM_CAPTURE_W * CAM_CAPTURE_H * 2 * 2) + (CAM_RGB565_SIZE * 4) + 65536;
+    Serial.printf("[Hệ thống] Đã tìm thấy PSRAM: Tổng %u bytes (%.1f MB), Còn trống %u bytes (%.2f MB)\n",
+                  (unsigned int)total_psram, total_psram / (1024.0f * 1024.0f),
+                  (unsigned int)free_psram, free_psram / (1024.0f * 1024.0f));
 
-    if (free_psram < EI_CLASSIFIER_TFLITE_LARGEST_ARENA_SIZE)
+    if (free_psram < min_required_psram)
     {
-        Serial.printf("[LỖI FATAL] PSRAM còn trống (%u bytes) nhỏ hơn Tensor Arena (%u bytes)!\n",
-                      free_psram, (uint32_t)EI_CLASSIFIER_TFLITE_LARGEST_ARENA_SIZE);
+        Serial.printf("[LỖI FATAL] PSRAM còn trống (%u bytes) nhỏ hơn mức yêu cầu tối thiểu (%u bytes) cho FOMO 320x320!\n",
+                      (unsigned int)free_psram, (unsigned int)min_required_psram);
         while (1)
         {
             delay(1000);
         }
     }
 
-    // Cấp phát buffer RGB565 chia sẻ giữa Core 1 và Core 0 (18,432 bytes trong SRAM nội siêu tốc)
-    shared_rgb_buf = (uint8_t *)heap_caps_malloc(CAM_RGB565_SIZE, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
-    if (!shared_rgb_buf) shared_rgb_buf = (uint8_t *)ps_malloc(CAM_RGB565_SIZE);
-    if (!shared_rgb_buf)
+    // 2. Cấp phát tĩnh Triple-Buffer 320x320 RGB565 (3 x 204,800 B) + AI Input Buffer (204,800 B) trong PSRAM
+    // Toàn bộ bộ đệm lớn được cấp phát 1 lần duy nhất lúc khởi động -> không bao giờ phân mảnh/tràn RAM
+    g_rgb_write_buf = (uint8_t *)ps_malloc(CAM_RGB565_SIZE);
+    g_rgb_ready_buf = (uint8_t *)ps_malloc(CAM_RGB565_SIZE);
+    g_rgb_encode_buf = (uint8_t *)ps_malloc(CAM_RGB565_SIZE);
+    g_fast_rgb565_input_buf = (uint8_t *)ps_malloc(AI_RGB565_SIZE);
+
+    if (!g_rgb_write_buf || !g_rgb_ready_buf || !g_rgb_encode_buf || !g_fast_rgb565_input_buf)
     {
-        Serial.println("[Hệ thống] LỖI FATAL: Không thể cấp phát shared_rgb_buf!");
+        Serial.println("[Hệ thống] LỖI FATAL: Không thể cấp phát bộ đệm 320x320 RGB565 trong PSRAM!");
         while (1) delay(1000);
     }
-
-    // Cấp phát & khởi tạo bảng LUT RGB565 sang int8 grayscale (64KB trong PSRAM, giải phóng 64KB SRAM nội)
-    rgb565_to_gray_lut = (int8_t *)ps_malloc(65536);
-    if (!rgb565_to_gray_lut) rgb565_to_gray_lut = (int8_t *)heap_caps_malloc(65536, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
-    if (!rgb565_to_gray_lut)
-    {
-        Serial.println("[Hệ thống] LỖI FATAL: Không thể cấp phát rgb565_to_gray_lut!");
-        while (1) delay(1000);
-    }
-
-    for (int i = 0; i < 65536; i++)
-    {
-        uint8_t b0 = (uint8_t)(i & 0xFF);
-        uint8_t b1 = (uint8_t)((i >> 8) & 0xFF);
-        uint32_t r = b0 & 0xF8;
-        uint32_t g = ((b0 & 0x07) << 5) | ((b1 & 0xE0) >> 3);
-        uint32_t b = (b1 & 0x1F) << 3;
-        int32_t gray = (19595 * r + 38469 * g + 7471 * b) >> 16;
-        int32_t val = gray - 128;
-        if (val < -128) val = -128;
-        if (val > 127) val = 127;
-        rgb565_to_gray_lut[i] = (int8_t)val;
-    }
-    Serial.println("[Hệ thống] Đã khởi tạo bảng LUT chuyển đổi RGB565->Int8 Grayscale (64KB PSRAM)");
-
-    // Cấp phát buffer int8 cho ngõ vào mô hình FOMO (16KB trong DRAM nội 0-wait-state)
-    g_fast_int8_input_buf = (int8_t *)heap_caps_malloc(AI_INPUT_W * AI_INPUT_H, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
-    if (!g_fast_int8_input_buf)
-    {
-        g_fast_int8_input_buf = (int8_t *)ps_malloc(AI_INPUT_W * AI_INPUT_H);
-    }
-    if (!g_fast_int8_input_buf)
-    {
-        Serial.println("[Hệ thống] LỖI FATAL: Không thể cấp phát g_fast_int8_input_buf!");
-        while (1) delay(1000);
-    }
-    Serial.printf("[Hệ thống] Đã cấp phát buffer ngõ vào FOMO 128x128 (%s)\n",
-                  esp_ptr_internal(g_fast_int8_input_buf) ? "Internal SRAM siêu tốc" : "PSRAM");
+    Serial.printf("[Hệ thống] Đã cấp phát 4 bộ đệm 320x320 RGB565 trong PSRAM (%.0f KB) | Còn trống PSRAM: %.2f MB\n",
+                  (4.0f * CAM_RGB565_SIZE) / 1024.0f,
+                  ESP.getFreePsram() / (1024.0f * 1024.0f));
 
     initLCD();
     connectWiFi();
@@ -1644,7 +2012,11 @@ void setup()
         while (1)
             delay(1000);
     }
-    Serial.println("[Camera] Khởi tạo Camera THÀNH CÔNG (96x96 RGB565 trong SRAM, Upsampler 96x96 -> 128x128 cho AI)");
+    Serial.printf("[Camera] Khởi tạo Camera THÀNH CÔNG (OV2640 HVGA 480x320 -> Center-Crop %dx%d RGB565 cho Web & AI %dx%d RGB)\n",
+                  CAM_W, CAM_H, AI_INPUT_W, AI_INPUT_H);
+    Serial.printf("[Bộ nhớ] Sau khởi tạo Camera: Free PSRAM = %u KB | Free DRAM nội = %u KB\n",
+                  (unsigned int)(ESP.getFreePsram() / 1024),
+                  (unsigned int)(heap_caps_get_free_size(MALLOC_CAP_INTERNAL) / 1024));
 
     xFrameMutex = xSemaphoreCreateMutex();
     xFrameReadySem = xSemaphoreCreateBinary();
@@ -1658,17 +2030,11 @@ void setup()
         while (1) delay(1000);
     }
 
-    // 1. Core 1 - Camera Stream Task: Chạy liên tục ở tốc độ 20-30 FPS (Ưu tiên: 3)
-    xTaskCreatePinnedToCore(
-        camera_stream_task,
-        "Cam_Stream_Task",
-        1024 * 8,
-        NULL,
-        3,
-        NULL,
-        1);
+    // Khởi tạo DRAM Scratchpad & Dual-Core Work-Stealing TRƯỚC khi tạo AI Worker Task
+    esp_nn_dualcore_init();
 
-    // 2. Core 1 - AI Worker Task: Chạy suy luận FOMO 128x128 tăng tốc SIMD bất đồng bộ (Ưu tiên: 2)
+    // 1. Core 1 (ĐỘC QUYỀN 100%) - AI Worker Task: Suy luận FOMO với ESP-NN S3 SIMD + Dual-Core (< 500ms)
+    // Cô lập hoàn toàn khỏi Camera/WiFi trên Core 0 giúp tránh xóa Cache L1 32KB và tối đa tốc độ suy luận
     xTaskCreatePinnedToCore(
         ai_worker_task,
         "AI_Worker_Task",
@@ -1678,12 +2044,21 @@ void setup()
         NULL,
         1);
 
-    // 3. Core 0 - TCP Stream Task: Nén JPEG và truyền mạng socket TCP (Ưu tiên: 2)
-    // Tăng stack lên 20KB để frame2jpg (Huffman + DCT tables) và WiFiClient không bao giờ tràn stack
+    // 2. Core 0 - Camera Stream Task: Thu khung hình 480x320, cắt 320x320, vẽ khung & hoán đổi 0-copy (Ưu tiên: 3)
+    xTaskCreatePinnedToCore(
+        camera_stream_task,
+        "Cam_Stream_Task",
+        1024 * 8,
+        NULL,
+        3,
+        NULL,
+        0);
+
+    // 3. Core 0 - TCP Stream Task: Nén JPEG 320x320 và truyền mạng socket TCP (Ưu tiên: 2, Stack 12KB an toàn)
     xTaskCreatePinnedToCore(
         tcp_stream_task,
         "TCP_Stream_Task",
-        1024 * 8,
+        1024 * 12,
         NULL,
         2,
         NULL,
