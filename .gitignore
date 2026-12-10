@@ -1,5 +1,7 @@
-# PlatformIO build artifacts
+# PlatformIO & Cloudflare build artifacts
 .pio/
+.cloudflare/
+node_modules/
 *.o
 *.a
 *.elf

@@ -198,20 +198,21 @@ Giao diện quản lý hiển thị tại: [http://127.0.0.1:5000/](http://127.0
 
 ## 6. Triển Khai Giao Diện Web & Dữ Liệu Lên Cloudflare (`mo-hinh-dem-va-phan-loai`)
 
-> **Lưu ý quy tắc DNS:** Tên miền/subdomain trên Internet và Cloudflare chỉ chấp nhận chữ thường (`a-z`), số (`0-9`) và dấu gạch ngang (`-`), không cho phép dấu gạch dưới (`_`). Do đó tên miền chuẩn tương ứng là **`mo-hinh-dem-va-phan-loai`**.
+> **Địa chỉ Web đã triển khai trực tiếp trên Cloudflare:**
+> **https://mo-hinh-dem-va-phan-loai.xuongsuper2004.workers.dev**
+> *(Lưu ý quy tắc DNS: ký tự gạch dưới `_` không hợp lệ trong tên miền Web/Cloudflare theo RFC 1123, do đó tên miền chuẩn tương ứng là `mo-hinh-dem-va-phan-loai`.)*
 
-1. **Đồng bộ dữ liệu đếm mới nhất vào thư mục tĩnh `web/data/` (không chứa token/mật khẩu):**
+1. **Cập nhật dữ liệu đếm mới nhất lên Cloudflare (1 click):**
+   Chạy `deploy_cloudflare.bat` (hoặc hai lệnh sau):
    ```bash
    python sync_web_data.py
+   cf deploy ./web
    ```
-2. **Liên kết GitHub (`Hasatee/counting_web`) với Cloudflare (Workers Static Assets hoặc Cloudflare Pages):**
-   - Trong Cloudflare Dashboard, chọn **Workers & Pages -> Create -> Import a repository** -> chọn `Hasatee/counting_web` (nhánh `main`).
-   - Đặt tên dự án: **`mo-hinh-dem-va-phan-loai`**.
-   - Đặt thư mục đầu ra tĩnh (**Build output / Assets directory**): **`web`** (để trống Build command).
-   - Sau khi triển khai, truy cập **`https://mo-hinh-dem-va-phan-loai.pages.dev`** (hoặc `mo-hinh-dem-va-phan-loai.<subdomain>.workers.dev`) để xem lịch sử đếm, xuất CSV 24/7.
+2. **Bật tự động triển khai mỗi khi push GitHub (`Hasatee/counting_web`):**
+   - Mở Cloudflare Dashboard → **Workers & Pages** → chọn **`mo-hinh-dem-va-phan-loai`** → **Settings** → **Build** → **Connect** tới repo `Hasatee/counting_web` (nhánh `main`, lệnh triển khai `npx cf deploy ./web`).
 3. **Xem Camera ESP32-S3 thời gian thực từ xa qua Cloudflare Tunnel:**
-   - Khởi chạy `run_server.bat` (đặt thêm `SERVER_AUTH_TOKEN` nếu muốn bảo vệ nút Reset công khai), sau đó chạy `run_cloudflare_tunnel.bat`.
-   - Sao chép URL `https://*.trycloudflare.com` (hoặc tên miền riêng nếu đã thêm domain vào Cloudflare DNS) và dán vào thanh **"Liên kết trực tiếp Camera ESP32-S3"** trên giao diện Web Cloudflare.
+   - Khởi chạy `run_server.bat` (khuyến nghị đặt thêm `SERVER_AUTH_TOKEN` để bảo vệ nút Reset), sau đó chạy `run_cloudflare_tunnel.bat`.
+   - Sao chép URL `https://*.trycloudflare.com` (hoặc tên miền riêng nếu gắn domain vào Cloudflare DNS) và dán vào thanh **"Liên kết trực tiếp Camera ESP32-S3"** trên trang **https://mo-hinh-dem-va-phan-loai.xuongsuper2004.workers.dev**.
 
 ---
 
