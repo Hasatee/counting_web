@@ -550,7 +550,7 @@ struct DormantTrack
 };
 #define MAX_DORMANT 40
 #define DORMANT_LIFETIME_MS 4000      // Giữ vết 4.0 giây khi vật thể bị che khuất/chói sáng tạm thời
-#define DORMANT_DIST_THRESHOLD 40.0f  // Bán kính 40px/320px để chống đếm trùng mà không nuốt vít đặt song song kế bên
+#define DORMANT_DIST_THRESHOLD 22.0f  // Bán kính hẹp 22px/320px để chống đếm trùng mà không nuốt vít đặt sát kế bên
 static DormantTrack dormant_tracks[MAX_DORMANT];
 static int dormant_count = 0;
 
@@ -598,6 +598,17 @@ static volatile bool g_ai_worker_busy = false;
 extern "C" {
     uint8_t *g_fast_rgb565_input_buf = NULL;
 }
+// Bộ đệm phân tích tương phản cục bộ 160x160 trong PSRAM (~226 KB) tinh chỉnh khung ốc vít sau FOMO:
+// diệt triệt để tách khung trên 1 vít đơn và tách chính xác cụm 2..10 vít đặt chụm/xòe quạt sát nhau.
+#define SEG_W 160
+#define SEG_H 160
+#define SEG_PIXELS (SEG_W * SEG_H)
+#define SEG_INTEG_W (SEG_W + 1)
+static uint8_t  *g_ai_gray160  = NULL;
+static uint8_t  *g_seg_work1   = NULL;
+static uint8_t  *g_seg_diff160 = NULL;
+static int32_t  *g_seg_integ   = NULL;
+static uint16_t *g_seg_bfs_q   = NULL;
 static volatile uint16_t g_latest_ai_time_ms = 0;
 static uint16_t shared_ai_time = 0;
 
@@ -779,6 +790,63 @@ static void IRAM_ATTR resize320ToAI_RGB565(const uint8_t *src, uint8_t *dst)
         memcpy(dst8 + (size_t)y * AI_INPUT_W * 2, out_row, AI_INPUT_W * 2);
     }
 #endif
+}
+
+// ----- HÀM HẠ MẪU NHANH 320x320 RGB565 -> 160x160 GRAYSCALE (ITU-R 601-2 LUT, < 0.8ms) -----
+
+static void IRAM_ATTR downsample320RGB565ToGray160(const uint8_t *src320, uint8_t *dst160)
+{
+    if (!src320 || !dst160)
+        return;
+
+    static bool lut_ready = false;
+    static uint16_t r5_lut[32];
+    static uint16_t g6_lut[64];
+    static uint16_t b5_lut[32];
+    if (!lut_ready)
+    {
+        for (int i = 0; i < 32; i++)
+        {
+            uint32_t v8 = (uint32_t)((i << 3) | (i >> 2));
+            r5_lut[i] = (uint16_t)(77U * v8);
+            b5_lut[i] = (uint16_t)(29U * v8);
+        }
+        for (int i = 0; i < 64; i++)
+        {
+            uint32_t v8 = (uint32_t)((i << 2) | (i >> 4));
+            g6_lut[i] = (uint16_t)(150U * v8);
+        }
+        lut_ready = true;
+    }
+
+    uint8_t row0[CAM_W * 2];
+    uint8_t row1[CAM_W * 2];
+    uint8_t out_row[SEG_W];
+
+    for (int y = 0; y < SEG_H; y++)
+    {
+        const size_t sy = (size_t)(y * 2);
+        memcpy(row0, src320 + sy * CAM_W * 2, CAM_W * 2);
+        memcpy(row1, src320 + (sy + 1) * CAM_W * 2, CAM_W * 2);
+
+        const uint8_t *p0 = row0;
+        const uint8_t *p1 = row1;
+        for (int x = 0; x < SEG_W; x++)
+        {
+            uint8_t a0 = p0[0], a1 = p0[1], b0 = p0[2], b1 = p0[3];
+            uint8_t c0 = p1[0], c1 = p1[1], d0 = p1[2], d1 = p1[3];
+            p0 += 4;
+            p1 += 4;
+
+            uint32_t s = (uint32_t)r5_lut[a0 >> 3] + g6_lut[((a0 & 7) << 3) | (a1 >> 5)] + b5_lut[a1 & 31]
+                       + (uint32_t)r5_lut[b0 >> 3] + g6_lut[((b0 & 7) << 3) | (b1 >> 5)] + b5_lut[b1 & 31]
+                       + (uint32_t)r5_lut[c0 >> 3] + g6_lut[((c0 & 7) << 3) | (c1 >> 5)] + b5_lut[c1 & 31]
+                       + (uint32_t)r5_lut[d0 >> 3] + g6_lut[((d0 & 7) << 3) | (d1 >> 5)] + b5_lut[d1 & 31];
+            uint32_t g = (s + 512U) >> 10;
+            out_row[x] = (g > 255U) ? 255U : (uint8_t)g;
+        }
+        memcpy(dst160 + (size_t)y * SEG_W, out_row, SEG_W);
+    }
 }
 
 // ----- HÀM RESET BỘ ĐẾM -----
@@ -1353,6 +1421,646 @@ static void mergeSplitDetections(Detection *dets, int &det_cnt)
     }
 }
 
+// ----- TINH CHỈNH KHUNG ỐC VÍT LAI (HYBRID FOMO + TƯƠNG PHẢN CỤC BỘ 160x160) -----
+// Kết hợp cổng ngữ nghĩa FOMO AI (chống nhiễu nền/tay/đai ốc) với phân tích ảnh xám 160x160 (~4-5ms):
+// 1. Cụm vít đơn (area < 300 hoặc bề dày chuẩn hóa minor_std < 3.3): gộp tuyệt đối thành ĐÚNG 1 khung chuẩn tâm.
+// 2. Cụm nhiều vít đặt chụm/xòe quạt (area >= 300 && minor_std >= 3.3): quét 12 góc trục thân (0..165°),
+//    lập 3 lát cắt vuông góc thân vít, xác nhận chéo đa lát cắt & loại đỉnh giả, xuất đúng từng khung cho từng vít.
+// 3. Cụm có lẫn đai ốc (nuts) hoặc hình dạng bất quy tắc (vít xếp chữ X/nối đuôi): tự động giữ nguyên kết quả FOMO.
+
+static void boxFilter160(const uint8_t *src, uint8_t *dst, int32_t *integ, int r)
+{
+    memset(integ, 0, (size_t)SEG_INTEG_W * sizeof(int32_t));
+    for (int y = 0; y < SEG_H; y++)
+    {
+        const uint8_t *srow = src + y * SEG_W;
+        const int32_t *prev = integ + y * SEG_INTEG_W;
+        int32_t *curr = integ + (y + 1) * SEG_INTEG_W;
+        curr[0] = 0;
+        int32_t row_sum = 0;
+        for (int x = 0; x < SEG_W; x++)
+        {
+            row_sum += (int32_t)srow[x];
+            curr[x + 1] = prev[x + 1] + row_sum;
+        }
+    }
+
+    for (int y = 0; y < SEG_H; y++)
+    {
+        const int y0 = (y - r > 0) ? (y - r) : 0;
+        const int y1 = (y + r + 1 < SEG_H) ? (y + r + 1) : SEG_H;
+        const int32_t *r0 = integ + y0 * SEG_INTEG_W;
+        const int32_t *r1 = integ + y1 * SEG_INTEG_W;
+        const int dy = y1 - y0;
+        uint8_t *drow = dst + y * SEG_W;
+        for (int x = 0; x < SEG_W; x++)
+        {
+            const int x0 = (x - r > 0) ? (x - r) : 0;
+            const int x1 = (x + r + 1 < SEG_W) ? (x + r + 1) : SEG_W;
+            const int32_t sum = r1[x1] - r0[x1] - r1[x0] + r0[x0];
+            const int32_t cnt = dy * (x1 - x0);
+            drow[x] = (uint8_t)((sum + (cnt >> 1)) / cnt);
+        }
+    }
+}
+
+static int find1DPeaks(const float *prof, int n, int *out_idx, int max_peaks,
+                       float min_val, float min_dist, float min_prom)
+{
+    int cand_idx[32];
+    float cand_val[32];
+    int cand_cnt = 0;
+
+    for (int i = 0; i < n; i++)
+    {
+        const float v = prof[i];
+        const float left = (i > 0) ? prof[i - 1] : 0.0f;
+        const float right = (i + 1 < n) ? prof[i + 1] : 0.0f;
+        if (v >= min_val && v >= left && v > right)
+        {
+            float lmin = v;
+            bool rose_l = false;
+            for (int j = i - 1; j >= 0; j--)
+            {
+                if (prof[j] < lmin) lmin = prof[j];
+                if (prof[j] > v) { rose_l = true; break; }
+            }
+            if (!rose_l) lmin = 0.0f;
+
+            float rmin = v;
+            bool rose_r = false;
+            for (int j = i + 1; j < n; j++)
+            {
+                if (prof[j] < rmin) rmin = prof[j];
+                if (prof[j] > v) { rose_r = true; break; }
+            }
+            if (!rose_r) rmin = 0.0f;
+
+            const float prom = v - ((lmin > rmin) ? lmin : rmin);
+            if (prom >= min_prom && cand_cnt < 32)
+            {
+                cand_idx[cand_cnt] = i;
+                cand_val[cand_cnt] = v;
+                cand_cnt++;
+            }
+        }
+    }
+
+    // Sắp xếp ứng viên theo cường độ giảm dần rồi lọc khoảng cách tối thiểu min_dist
+    for (int i = 0; i < cand_cnt - 1; i++)
+    {
+        for (int j = i + 1; j < cand_cnt; j++)
+        {
+            if (cand_val[j] > cand_val[i])
+            {
+                float tv = cand_val[i]; cand_val[i] = cand_val[j]; cand_val[j] = tv;
+                int ti = cand_idx[i]; cand_idx[i] = cand_idx[j]; cand_idx[j] = ti;
+            }
+        }
+    }
+
+    int kept_cnt = 0;
+    for (int i = 0; i < cand_cnt && kept_cnt < max_peaks; i++)
+    {
+        bool far_enough = true;
+        for (int k = 0; k < kept_cnt; k++)
+        {
+            if (fabsf((float)(cand_idx[i] - out_idx[k])) < min_dist)
+            {
+                far_enough = false;
+                break;
+            }
+        }
+        if (far_enough)
+        {
+            out_idx[kept_cnt++] = cand_idx[i];
+        }
+    }
+
+    // Sắp xếp tăng dần theo vị trí trục u
+    for (int i = 0; i < kept_cnt - 1; i++)
+    {
+        for (int j = i + 1; j < kept_cnt; j++)
+        {
+            if (out_idx[j] < out_idx[i])
+            {
+                int ti = out_idx[i]; out_idx[i] = out_idx[j]; out_idx[j] = ti;
+            }
+        }
+    }
+    return kept_cnt;
+}
+
+static float cosineCorr1D(const float *a, const float *b, int n)
+{
+    float dot = 0.0f, na = 0.0f, nb = 0.0f;
+    for (int i = 0; i < n; i++)
+    {
+        dot += a[i] * b[i];
+        na += a[i] * a[i];
+        nb += b[i] * b[i];
+    }
+    const float denom = sqrtf(na * nb);
+    return (denom > 1e-3f) ? (dot / denom) : 0.0f;
+}
+
+static void refineScrewDetectionsWithVision(const uint8_t *gray160, Detection *dets, int &det_cnt)
+{
+    if (!gray160 || !g_seg_work1 || !g_seg_diff160 || !g_seg_integ || !g_seg_bfs_q || det_cnt <= 0)
+        return;
+
+    bool any_screw = false;
+    for (int i = 0; i < det_cnt; i++)
+    {
+        if (dets[i].type == 1)
+        {
+            any_screw = true;
+            break;
+        }
+    }
+    if (!any_screw)
+        return;
+
+    // 1. Trừ nền cục bộ 2 lượt (r = 18 trong 160x160 = 36px trong 320x320) -> bất biến với đốm đèn chói & độ sáng bàn
+    boxFilter160(gray160, g_seg_work1, g_seg_integ, 18);
+    for (int i = 0; i < SEG_PIXELS; i++)
+    {
+        const int d = (int)g_seg_work1[i] - (int)gray160[i];
+        g_seg_diff160[i] = (d > 14) ? g_seg_work1[i] : gray160[i];
+    }
+    boxFilter160(g_seg_diff160, g_seg_work1, g_seg_integ, 18);
+    for (int i = 0; i < SEG_PIXELS; i++)
+    {
+        const int d = (int)g_seg_work1[i] - (int)gray160[i];
+        g_seg_diff160[i] = (d > 0) ? (uint8_t)d : 0U;
+    }
+
+    // Tái sử dụng g_seg_work1 làm mảng đánh dấu visited cho BFS (tiết kiệm 25KB PSRAM)
+    memset(g_seg_work1, 0, SEG_PIXELS);
+
+    // Bảng sin/cos 12 góc quét (0..165° bước 15°) và bộ đệm lát cắt tĩnh trên Core 1 (không tốn stack)
+    static const float COS_TAB[12] = {
+        1.000000f,  0.965926f,  0.866025f,  0.707107f,  0.500000f,  0.258819f,
+        0.000000f, -0.258819f, -0.500000f, -0.707107f, -0.866025f, -0.965926f
+    };
+    static const float SIN_TAB[12] = {
+        0.000000f,  0.258819f,  0.500000f,  0.707107f,  0.866025f,  0.965926f,
+        1.000000f,  0.965926f,  0.866025f,  0.707107f,  0.500000f,  0.258819f
+    };
+    static float s_profs[3][SEG_W];
+    static float s_tmp_prof[SEG_W];
+
+    bool det_consumed[MAX_DETECTIONS] = {false};
+    Detection out_dets[MAX_DETECTIONS];
+    int out_cnt = 0;
+
+    // 2. Duyệt từng thành phần liên thông 4 hướng có tương phản cục bộ diff >= 22
+    for (int sy = 0; sy < SEG_H; sy++)
+    {
+        const int row_off = sy * SEG_W;
+        for (int sx = 0; sx < SEG_W; sx++)
+        {
+            const int start_idx = row_off + sx;
+            if (g_seg_diff160[start_idx] < 22 || g_seg_work1[start_idx] != 0)
+                continue;
+
+            int head = 0, tail = 0;
+            g_seg_bfs_q[tail++] = (uint16_t)start_idx;
+            g_seg_work1[start_idx] = 1;
+
+            int bx0 = sx, bx1 = sx, by0 = sy, by1 = sy;
+            int32_t sum_x = 0, sum_y = 0;
+
+            while (head < tail)
+            {
+                const int idx = (int)g_seg_bfs_q[head++];
+                const int cy = idx / SEG_W;
+                const int cx = idx - cy * SEG_W;
+
+                sum_x += cx;
+                sum_y += cy;
+                if (cx < bx0) bx0 = cx;
+                if (cx > bx1) bx1 = cx;
+                if (cy < by0) by0 = cy;
+                if (cy > by1) by1 = cy;
+
+                if (cx > 0)
+                {
+                    const int n = idx - 1;
+                    if (g_seg_diff160[n] >= 22 && g_seg_work1[n] == 0)
+                    {
+                        g_seg_work1[n] = 1;
+                        g_seg_bfs_q[tail++] = (uint16_t)n;
+                    }
+                }
+                if (cx + 1 < SEG_W)
+                {
+                    const int n = idx + 1;
+                    if (g_seg_diff160[n] >= 22 && g_seg_work1[n] == 0)
+                    {
+                        g_seg_work1[n] = 1;
+                        g_seg_bfs_q[tail++] = (uint16_t)n;
+                    }
+                }
+                if (cy > 0)
+                {
+                    const int n = idx - SEG_W;
+                    if (g_seg_diff160[n] >= 22 && g_seg_work1[n] == 0)
+                    {
+                        g_seg_work1[n] = 1;
+                        g_seg_bfs_q[tail++] = (uint16_t)n;
+                    }
+                }
+                if (cy + 1 < SEG_H)
+                {
+                    const int n = idx + SEG_W;
+                    if (g_seg_diff160[n] >= 22 && g_seg_work1[n] == 0)
+                    {
+                        g_seg_work1[n] = 1;
+                        g_seg_bfs_q[tail++] = (uint16_t)n;
+                    }
+                }
+            }
+
+            const int area = tail;
+            if (area < 45)
+                continue;
+
+            // 3. Cổng ngữ nghĩa FOMO: chỉ tinh chỉnh cụm có khớp screw và KHÔNG lẫn nuts
+            const int cx0 = bx0 * 2 - 10;
+            const int cy0 = by0 * 2 - 10;
+            const int cx1 = (bx1 + 1) * 2 + 10;
+            const int cy1 = (by1 + 1) * 2 + 10;
+
+            bool has_screw = false;
+            bool has_nut = false;
+            for (int d = 0; d < det_cnt; d++)
+            {
+                if (dets[d].rx <= cx1 && (dets[d].rx + dets[d].rw) >= cx0 &&
+                    dets[d].ry <= cy1 && (dets[d].ry + dets[d].rh) >= cy0)
+                {
+                    if (dets[d].type == 1)
+                        has_screw = true;
+                    else if (dets[d].type == 2)
+                        has_nut = true;
+                }
+            }
+            if (!has_screw || has_nut)
+                continue;
+
+            // 4. Tính PCA 2D cho cụm để phân biệt vít đơn vs cụm nhiều vít chụm nhau
+            const float inv_area = 1.0f / (float)area;
+            const float mx = (float)sum_x * inv_area;
+            const float my = (float)sum_y * inv_area;
+
+            float sxx = 0.0f, syy = 0.0f, sxy = 0.0f;
+            for (int k = 0; k < area; k++)
+            {
+                const int idx = (int)g_seg_bfs_q[k];
+                const int py_i = idx / SEG_W;
+                const int px_i = idx - py_i * SEG_W;
+                const float dx = (float)px_i - mx;
+                const float dy = (float)py_i - my;
+                sxx += dx * dx;
+                syy += dy * dy;
+                sxy += dx * dy;
+            }
+            sxx *= inv_area;
+            syy *= inv_area;
+            sxy *= inv_area;
+
+            const float tr = sxx + syy;
+            const float diff_xy = sxx - syy;
+            const float disc = sqrtf(fmaxf(0.0f, diff_xy * diff_xy + 4.0f * sxy * sxy));
+            const float major_std = sqrtf(fmaxf(0.0f, 0.5f * (tr + disc)));
+            const float minor_std = sqrtf(fmaxf(0.0f, 0.5f * (tr - disc)));
+
+            // Trường hợp A: Vít đơn lẻ -> gom tuyệt đối mọi khung FOMO đè lên cụm này thành ĐÚNG 1 khung chuẩn tâm
+            if (area < 300 || (minor_std < 3.3f && major_std < 18.0f))
+            {
+                for (int d = 0; d < det_cnt; d++)
+                {
+                    if (dets[d].type == 1 &&
+                        dets[d].rx <= cx1 && (dets[d].rx + dets[d].rw) >= cx0 &&
+                        dets[d].ry <= cy1 && (dets[d].ry + dets[d].rh) >= cy0)
+                    {
+                        det_consumed[d] = true;
+                    }
+                }
+
+                if (out_cnt < MAX_DETECTIONS)
+                {
+                    int bw = (int)(sqrtf(sxx) * 4.4f + 0.5f);
+                    int bh = (int)(sqrtf(syy) * 4.4f + 0.5f);
+                    if (bw < 14) bw = 14;
+                    if (bw > 38) bw = 38;
+                    if (bh < 14) bh = 14;
+                    if (bh > 38) bh = 38;
+
+                    const float c320_x = mx * 2.0f + 0.5f;
+                    const float c320_y = my * 2.0f + 0.5f;
+                    int rx = (int)(c320_x - bw * 0.5f + 0.5f);
+                    int ry = (int)(c320_y - bh * 0.5f + 0.5f);
+                    if (rx < 0) rx = 0;
+                    if (ry < 0) ry = 0;
+                    if (rx + bw > CAM_W) rx = CAM_W - bw;
+                    if (ry + bh > CAM_H) ry = CAM_H - bh;
+
+                    out_dets[out_cnt++] = {c320_x, c320_y, rx, ry, bw, bh, 1};
+                }
+                continue;
+            }
+
+            // Trường hợp B: Hai vít nối đuôi thẳng hàng (mỏng nhưng rất dài) -> giữ nguyên kết quả FOMO tách 2 đầu
+            if (minor_std < 3.3f)
+                continue;
+
+            // Trường hợp C: Cụm nhiều vít đặt chụm/xòe quạt -> quét 12 góc tìm trục thân vít & tách từng vít
+            float best_score = -1.0f;
+            int best_ang = -1;
+            float best_u_min = 0.0f;
+            float best_v_std = 0.0f;
+            int best_chosen_s = -1;
+            int best_conf_cnt = 0;
+            int best_conf_p[24];
+            int best_raw_p[3][24];
+            int best_raw_cnt[3] = {0, 0, 0};
+
+            for (int ang = 0; ang < 12; ang++)
+            {
+                const float ax = COS_TAB[ang];
+                const float ay = SIN_TAB[ang];
+                const float px = -ay;
+                const float py = ax;
+
+                float u_min = 1e9f, u_max = -1e9f;
+                float v_min = 1e9f, v_max = -1e9f;
+                float v_sq_sum = 0.0f;
+
+                for (int k = 0; k < area; k++)
+                {
+                    const int idx = (int)g_seg_bfs_q[k];
+                    const int py_i = idx / SEG_W;
+                    const int px_i = idx - py_i * SEG_W;
+                    const float dx = (float)px_i - mx;
+                    const float dy = (float)py_i - my;
+                    const float u = dx * px + dy * py;
+                    const float v = dx * ax + dy * ay;
+                    if (u < u_min) u_min = u;
+                    if (u > u_max) u_max = u;
+                    if (v < v_min) v_min = v;
+                    if (v > v_max) v_max = v;
+                    v_sq_sum += v * v;
+                }
+
+                const float v_std = sqrtf(v_sq_sum * inv_area);
+                if (v_max - v_min < 22.0f || v_std < 5.0f)
+                    continue;
+
+                const int nbins = (int)floorf(u_max - u_min) + 1;
+                if (nbins < 8 || nbins > SEG_W)
+                    continue;
+
+                const float b_lo[3] = {-0.95f * v_std, -0.30f * v_std,  0.35f * v_std};
+                const float b_hi[3] = {-0.30f * v_std,  0.35f * v_std,  1.00f * v_std};
+
+                for (int s = 0; s < 3; s++)
+                {
+                    memset(s_profs[s], 0, (size_t)nbins * sizeof(float));
+                }
+
+                for (int k = 0; k < area; k++)
+                {
+                    const int idx = (int)g_seg_bfs_q[k];
+                    const int py_i = idx / SEG_W;
+                    const int px_i = idx - py_i * SEG_W;
+                    const float dx = (float)px_i - mx;
+                    const float dy = (float)py_i - my;
+                    const float v = dx * ax + dy * ay;
+
+                    int s = -1;
+                    if (v >= b_lo[0] && v <= b_hi[0]) s = 0;
+                    else if (v > b_lo[1] && v <= b_hi[1]) s = 1;
+                    else if (v > b_lo[2] && v <= b_hi[2]) s = 2;
+                    if (s < 0)
+                        continue;
+
+                    const float u = dx * px + dy * py;
+                    int bi = (int)floorf(u - u_min + 0.5f);
+                    if (bi < 0) bi = 0;
+                    else if (bi >= nbins) bi = nbins - 1;
+                    s_profs[s][bi] += (float)g_seg_diff160[idx];
+                }
+
+                int raw_p[3][24];
+                int raw_cnt[3];
+                for (int s = 0; s < 3; s++)
+                {
+                    const float inv_len = 1.0f / fmaxf(1.0f, b_hi[s] - b_lo[s]);
+                    for (int bi = 0; bi < nbins; bi++)
+                    {
+                        s_tmp_prof[bi] = s_profs[s][bi] * inv_len;
+                    }
+                    if (nbins >= 3)
+                    {
+                        s_profs[s][0] = 0.75f * s_tmp_prof[0] + 0.25f * s_tmp_prof[1];
+                        for (int bi = 1; bi < nbins - 1; bi++)
+                        {
+                            s_profs[s][bi] = 0.25f * s_tmp_prof[bi - 1] + 0.50f * s_tmp_prof[bi] + 0.25f * s_tmp_prof[bi + 1];
+                        }
+                        s_profs[s][nbins - 1] = 0.25f * s_tmp_prof[nbins - 2] + 0.75f * s_tmp_prof[nbins - 1];
+                    }
+                    else
+                    {
+                        memcpy(s_profs[s], s_tmp_prof, (size_t)nbins * sizeof(float));
+                    }
+                    raw_cnt[s] = find1DPeaks(s_profs[s], nbins, raw_p[s], 24, 24.0f, 4.5f, 5.0f);
+                }
+
+                const float c01 = cosineCorr1D(s_profs[0], s_profs[1], nbins);
+                const float c12 = cosineCorr1D(s_profs[1], s_profs[2], nbins);
+                const float align_bonus = fmaxf(0.0f, 0.5f * (c01 + c12));
+
+                float slice_qual[3] = {0.0f, 0.0f, 0.0f};
+                int conf_p[3][24];
+                int conf_cnt[3] = {0, 0, 0};
+
+                for (int s = 0; s < 3; s++)
+                {
+                    for (int i = 0; i < raw_cnt[s]; i++)
+                    {
+                        const int pk = raw_p[s][i];
+                        int matches = 1;
+                        for (int s2 = 0; s2 < 3; s2++)
+                        {
+                            if (s2 == s) continue;
+                            for (int j = 0; j < raw_cnt[s2]; j++)
+                            {
+                                if (abs(raw_p[s2][j] - pk) <= 6)
+                                {
+                                    matches++;
+                                    break;
+                                }
+                            }
+                        }
+                        if (matches >= 2)
+                        {
+                            conf_p[s][conf_cnt[s]++] = pk;
+                        }
+                    }
+
+                    if (conf_cnt[s] >= 2)
+                    {
+                        int max_gap = 0;
+                        for (int k = 0; k < conf_cnt[s] - 1; k++)
+                        {
+                            const int g = conf_p[s][k + 1] - conf_p[s][k];
+                            if (g > max_gap) max_gap = g;
+                        }
+                        if (max_gap <= 16)
+                        {
+                            float sum_drop = 0.0f;
+                            float min_drop = 1e9f;
+                            const int n_valleys = conf_cnt[s] - 1;
+                            for (int k = 0; k < n_valleys; k++)
+                            {
+                                const int p1 = conf_p[s][k];
+                                const int p2 = conf_p[s][k + 1];
+                                float vmin_v = s_profs[s][p1];
+                                for (int bi = p1 + 1; bi <= p2; bi++)
+                                {
+                                    if (s_profs[s][bi] < vmin_v) vmin_v = s_profs[s][bi];
+                                }
+                                const float pmin = fminf(s_profs[s][p1], s_profs[s][p2]);
+                                const float drop = pmin - vmin_v;
+                                sum_drop += drop;
+                                if (drop < min_drop) min_drop = drop;
+                            }
+                            const float mean_drop = sum_drop / (float)n_valleys;
+                            slice_qual[s] = (mean_drop + 0.6f * min_drop) * (align_bonus * align_bonus) * (1.0f + 0.12f * (float)n_valleys);
+                        }
+                    }
+                }
+
+                const float ang_score = (slice_qual[0] + slice_qual[1] + slice_qual[2]) / 3.0f;
+                const float max_q = fmaxf(slice_qual[0], fmaxf(slice_qual[1], slice_qual[2]));
+
+                int chosen_s = -1;
+                for (int s = 0; s < 3; s++)
+                {
+                    if (conf_cnt[s] >= 2 && max_q > 0.0f && slice_qual[s] >= 0.72f * max_q)
+                    {
+                        if (chosen_s < 0 ||
+                            conf_cnt[s] > conf_cnt[chosen_s] ||
+                            (conf_cnt[s] == conf_cnt[chosen_s] && slice_qual[s] > slice_qual[chosen_s]))
+                        {
+                            chosen_s = s;
+                        }
+                    }
+                }
+
+                if (chosen_s >= 0 && ang_score > best_score)
+                {
+                    best_score = ang_score;
+                    best_ang = ang;
+                    best_u_min = u_min;
+                    best_v_std = v_std;
+                    best_chosen_s = chosen_s;
+                    best_conf_cnt = conf_cnt[chosen_s];
+                    memcpy(best_conf_p, conf_p[chosen_s], (size_t)best_conf_cnt * sizeof(int));
+                    for (int s = 0; s < 3; s++)
+                    {
+                        best_raw_cnt[s] = raw_cnt[s];
+                        memcpy(best_raw_p[s], raw_p[s], (size_t)raw_cnt[s] * sizeof(int));
+                    }
+                }
+            }
+
+            if (best_ang >= 0 && best_conf_cnt >= 2 && best_score >= 22.0f)
+            {
+                for (int d = 0; d < det_cnt; d++)
+                {
+                    if (dets[d].type == 1 &&
+                        dets[d].rx <= cx1 && (dets[d].rx + dets[d].rw) >= cx0 &&
+                        dets[d].ry <= cy1 && (dets[d].ry + dets[d].rh) >= cy0)
+                    {
+                        det_consumed[d] = true;
+                    }
+                }
+
+                const float ax = COS_TAB[best_ang];
+                const float ay = SIN_TAB[best_ang];
+                const float px = -ay;
+                const float py = ax;
+                const float v_mids[3] = {-0.625f * best_v_std, 0.025f * best_v_std, 0.675f * best_v_std};
+
+                const float hw320 = fmaxf(6.0f, fabsf(ax) * 20.0f + fabsf(px) * 5.0f);
+                const float hh320 = fmaxf(6.0f, fabsf(ay) * 20.0f + fabsf(py) * 5.0f);
+                const int bw = (int)(hw320 * 2.0f + 0.5f);
+                const int bh = (int)(hh320 * 2.0f + 0.5f);
+
+                for (int k = 0; k < best_conf_cnt && out_cnt < MAX_DETECTIONS; k++)
+                {
+                    const int pk = best_conf_p[k];
+                    float u_sum = (float)pk;
+                    float v_sum = v_mids[best_chosen_s];
+                    int m_cnt = 1;
+
+                    for (int s2 = 0; s2 < 3; s2++)
+                    {
+                        if (s2 == best_chosen_s) continue;
+                        int best_m = -1;
+                        int best_d = 7;
+                        for (int j = 0; j < best_raw_cnt[s2]; j++)
+                        {
+                            const int dist = abs(best_raw_p[s2][j] - pk);
+                            if (dist < best_d)
+                            {
+                                best_d = dist;
+                                best_m = best_raw_p[s2][j];
+                            }
+                        }
+                        if (best_m >= 0)
+                        {
+                            u_sum += (float)best_m;
+                            v_sum += v_mids[s2];
+                            m_cnt++;
+                        }
+                    }
+
+                    const float u_val = best_u_min + (u_sum / (float)m_cnt);
+                    const float v_val = v_sum / (float)m_cnt;
+                    const float cx160 = mx + u_val * px + v_val * ax;
+                    const float cy160 = my + u_val * py + v_val * ay;
+                    const float c320_x = cx160 * 2.0f + 0.5f;
+                    const float c320_y = cy160 * 2.0f + 0.5f;
+
+                    int rx = (int)(c320_x - bw * 0.5f + 0.5f);
+                    int ry = (int)(c320_y - bh * 0.5f + 0.5f);
+                    if (rx < 0) rx = 0;
+                    if (ry < 0) ry = 0;
+                    if (rx + bw > CAM_W) rx = CAM_W - bw;
+                    if (ry + bh > CAM_H) ry = CAM_H - bh;
+
+                    out_dets[out_cnt++] = {c320_x, c320_y, rx, ry, bw, bh, 1};
+                }
+            }
+        }
+    }
+
+    // 5. Giữ nguyên tất cả các phát hiện FOMO không bị thay thế (đai ốc & fallback vít khó)
+    for (int d = 0; d < det_cnt && out_cnt < MAX_DETECTIONS; d++)
+    {
+        if (!det_consumed[d])
+        {
+            out_dets[out_cnt++] = dets[d];
+        }
+    }
+
+    memcpy(dets, out_dets, (size_t)out_cnt * sizeof(Detection));
+    det_cnt = out_cnt;
+}
+
 // ----- TASK AI WORKER BẤT ĐỒNG BỘ (ĐỘC QUYỀN 100% CORE 1, Priority 2) -----
 
 void ai_worker_task(void *pvParameters)
@@ -1369,34 +2077,6 @@ void ai_worker_task(void *pvParameters)
             uint32_t t_start = millis();
             ei_impulse_result_t result = {0};
             EI_IMPULSE_ERROR res = run_classifier(&signal, &result, false);
-            uint32_t t_total = millis() - t_start;
-
-            // Lần chạy đầu tiên bao gồm cấp phát Persistent Arena + AllocateTensors (~80ms)
-            if (first_inference)
-            {
-                first_inference = false;
-                uint32_t steady_est = (uint32_t)(result.timing.dsp + result.timing.classification + result.timing.postprocessing);
-                g_latest_ai_time_ms = (uint16_t)steady_est;
-                Serial.printf("[AI Init] Lan dau: %u ms (DSP: %d ms, NN: %d ms, Post: %d ms) | res=%d | Free PSRAM: %u KB | Free DRAM: %u KB\n",
-                              t_total, result.timing.dsp, result.timing.classification, result.timing.postprocessing,
-                              (int)res,
-                              (unsigned int)(ESP.getFreePsram() / 1024),
-                              (unsigned int)(heap_caps_get_free_size(MALLOC_CAP_INTERNAL) / 1024));
-            }
-            else
-            {
-                g_latest_ai_time_ms = (uint16_t)t_total;
-                static uint32_t last_ai_log = 0;
-                if (millis() - last_ai_log >= 2000)
-                {
-                    last_ai_log = millis();
-                    Serial.printf("[AI Timing] Tong: %u ms (DSP: %d ms, NN: %d ms, Post: %d ms) - < 500ms: %s | Free PSRAM: %u KB | Free DRAM: %u KB\n",
-                                  t_total, result.timing.dsp, result.timing.classification, result.timing.postprocessing,
-                                  t_total < 500 ? "DAT" : "CHUA DAT",
-                                  (unsigned int)(ESP.getFreePsram() / 1024),
-                                  (unsigned int)(heap_caps_get_free_size(MALLOC_CAP_INTERNAL) / 1024));
-                }
-            }
 
             if (res == EI_IMPULSE_OK)
             {
@@ -1439,6 +2119,7 @@ void ai_worker_task(void *pvParameters)
                     }
                 }
                 mergeSplitDetections(temp_dets, det_cnt);
+                refineScrewDetectionsWithVision(g_ai_gray160, temp_dets, det_cnt);
 #endif
 
                 if (xSemaphoreTake(xAiMutex, pdMS_TO_TICKS(10)) == pdTRUE)
@@ -1453,6 +2134,34 @@ void ai_worker_task(void *pvParameters)
             {
                 Serial.printf("[AI Worker] Lỗi suy luận run_classifier: %d | Free PSRAM: %u B\n",
                               (int)res, (unsigned int)ESP.getFreePsram());
+            }
+
+            uint32_t t_total = millis() - t_start;
+            // Lần chạy đầu tiên bao gồm cấp phát Persistent Arena + AllocateTensors (~80ms)
+            if (first_inference)
+            {
+                first_inference = false;
+                uint32_t steady_est = (uint32_t)(result.timing.dsp + result.timing.classification + result.timing.postprocessing);
+                g_latest_ai_time_ms = (uint16_t)steady_est;
+                Serial.printf("[AI Init] Lan dau: %u ms (DSP: %d ms, NN: %d ms, Post: %d ms) | res=%d | Free PSRAM: %u KB | Free DRAM: %u KB\n",
+                              t_total, result.timing.dsp, result.timing.classification, result.timing.postprocessing,
+                              (int)res,
+                              (unsigned int)(ESP.getFreePsram() / 1024),
+                              (unsigned int)(heap_caps_get_free_size(MALLOC_CAP_INTERNAL) / 1024));
+            }
+            else
+            {
+                g_latest_ai_time_ms = (uint16_t)t_total;
+                static uint32_t last_ai_log = 0;
+                if (millis() - last_ai_log >= 2000)
+                {
+                    last_ai_log = millis();
+                    Serial.printf("[AI Timing] Tong: %u ms (DSP: %d ms, NN: %d ms, Post: %d ms) - < 500ms: %s | Free PSRAM: %u KB | Free DRAM: %u KB\n",
+                                  t_total, result.timing.dsp, result.timing.classification, result.timing.postprocessing,
+                                  t_total < 500 ? "DAT" : "CHUA DAT",
+                                  (unsigned int)(ESP.getFreePsram() / 1024),
+                                  (unsigned int)(heap_caps_get_free_size(MALLOC_CAP_INTERNAL) / 1024));
+                }
             }
 
             // Nhường 1 tick cho IDLE1 reset Task Watchdog rồi mở cờ và đánh thức Camera Task ngay lập tức (< 1ms)
@@ -1576,6 +2285,10 @@ void camera_stream_task(void *pvParameters)
                 memcpy(g_motion_ref, g_motion_cur, sizeof(g_motion_ref));
                 g_motion_ref_valid = true;
                 resize320ToAI_RGB565(g_rgb_write_buf, g_fast_rgb565_input_buf);
+                if (g_ai_gray160)
+                {
+                    downsample320RGB565ToGray160(g_rgb_write_buf, g_ai_gray160);
+                }
                 __sync_synchronize();
                 g_ai_worker_busy = true;
                 last_ai_trigger_ms = now_t;
@@ -2288,6 +3001,14 @@ void setup()
         Serial.println("[Hệ thống] LỖI FATAL: Không thể cấp phát bộ đệm RGB565 trong PSRAM!");
         while (1) delay(1000);
     }
+
+    g_ai_gray160  = (uint8_t *)ps_malloc(SEG_PIXELS);
+    g_seg_work1   = (uint8_t *)ps_malloc(SEG_PIXELS);
+    g_seg_diff160 = (uint8_t *)ps_malloc(SEG_PIXELS);
+    g_seg_integ   = (int32_t *)ps_malloc((size_t)SEG_INTEG_W * (size_t)SEG_INTEG_W * sizeof(int32_t));
+    g_seg_bfs_q   = (uint16_t *)ps_malloc((size_t)SEG_PIXELS * sizeof(uint16_t));
+    Serial.printf("[Hệ thống] Bộ đệm Hybrid Vision 160x160 PSRAM: %s (~226 KB)\n",
+                  (g_ai_gray160 && g_seg_work1 && g_seg_diff160 && g_seg_integ && g_seg_bfs_q) ? "OK" : "FALLBACK FOMO");
     Serial.printf("[Hệ thống] Đã cấp phát 3 bộ đệm %dx%d + 1 bộ đệm AI %dx%d trong PSRAM (%.0f KB) | Còn trống PSRAM: %.2f MB\n",
                   CAM_W, CAM_H, AI_INPUT_W, AI_INPUT_H,
                   (3.0f * CAM_RGB565_SIZE + AI_RGB565_SIZE) / 1024.0f,
