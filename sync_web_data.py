@@ -1,6 +1,7 @@
 """Đồng bộ dữ liệu thống kê đếm (không chứa token/mật khẩu) sang web/data/ cho Cloudflare Pages / Workers."""
 import datetime
 import json
+import re
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
@@ -8,6 +9,30 @@ WEB_DATA_DIR = ROOT / "web" / "data"
 SESSION_FILE = ROOT / "session_history.json"
 EVENTS_FILE = ROOT / "detection_events.jsonl"
 STATE_FILE = ROOT / "server_state.json"
+MODEL_VARS_FILE = ROOT / "lib" / "do_an_inferencing" / "src" / "model-parameters" / "model_variables.h"
+
+
+def detect_model_description():
+    """Đọc cấu hình mô hình hiện tại trực tiếp từ model_variables.h để tránh sai lệch phiên bản."""
+    default_desc = "Edge Impulse FOMO MobileNetV2 0.35 INT8 (128x128 Grayscale -> lưới 64x64)"
+    if not MODEL_VARS_FILE.exists():
+        return default_desc
+    try:
+        text = MODEL_VARS_FILE.read_text(encoding="utf-8", errors="ignore")
+        w_m = re.search(r"\.input_width\s*=\s*(\d+)", text)
+        h_m = re.search(r"\.input_height\s*=\s*(\d+)", text)
+        ow_m = re.search(r"\.out_width\s*=\s*(\d+)", text)
+        oh_m = re.search(r"\.out_height\s*=\s*(\d+)", text)
+        ch_m = re.search(r'"(Grayscale|RGB)"\s*//\s*select channels', text)
+        if w_m and h_m and ow_m and oh_m:
+            color = ch_m.group(1) if ch_m else "RGB"
+            return (
+                f"Edge Impulse FOMO MobileNetV2 0.35 INT8 "
+                f"({w_m.group(1)}x{h_m.group(1)} {color} -> lưới {ow_m.group(1)}x{oh_m.group(1)})"
+            )
+    except Exception:
+        pass
+    return default_desc
 
 
 def load_sessions():
@@ -74,7 +99,7 @@ def main():
 
     summary = {
         "project": "Hệ Thống Phân Loại & Đếm Đối Tượng AI (ESP32-S3 FOMO)",
-        "model": "Edge Impulse FOMO MobileNetV2 0.35 INT8 (256x256 -> lưới 64x64)",
+        "model": detect_model_description(),
         "camera_resolution": "320x320",
         "ai_latency_target_ms": 500,
         "updated_at": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),

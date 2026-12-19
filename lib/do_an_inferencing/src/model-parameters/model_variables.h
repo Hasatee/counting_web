@@ -61,14 +61,14 @@ ei_dsp_config_image_t ei_dsp_config_1188579_3 = {
     1, // int length of axes
     ei_dsp_config_1188579_3_named_axes, // named axes
     ei_dsp_config_1188579_3_named_axes_size, // size of the named axes array
-    "RGB" // select channels
+    "Grayscale" // select channels
 };
 
 const uint8_t ei_dsp_blocks_1188579_1_size = 1;
 ei_model_dsp_t ei_dsp_blocks_1188579_1[ei_dsp_blocks_1188579_1_size] = {
     { // DSP block 3
         3,
-        196608, // output size
+        16384, // output size
         &extract_image_features, // DSP function pointer
         (void*)&ei_dsp_config_1188579_3, // pointer to config struct
         ei_dsp_config_1188579_3_axes, // array of offsets into the input stream, one for each axis
@@ -145,14 +145,16 @@ const ei_impulse_t impulse_1188579_1 = {
     .project_name = "do_an",
     .impulse_id = 1,
     .impulse_name = "Impulse #1",
-    .deploy_version = 3,
+    .deploy_version = 5,
 
-    .nn_input_frame_size = 196608,
-    .raw_sample_count = 65536, // note a sample is 1 value from EVERY channel
-    .raw_samples_per_frame = 1, // aka total number of input axes/channels
-    .dsp_input_frame_size = 65536 * 1,
-    .input_width = 256,
-    .input_height = 256,
+    .nn_input_frame_size = 16384,
+    // note a sample is 1 value from EVERY channel
+    .raw_sample_count = 16384,
+    // aka total number of input axes/channels
+    .raw_samples_per_frame = 1,
+    .dsp_input_frame_size = 16384 * 1,
+    .input_width = 128,
+    .input_height = 128,
     .input_frames = 1,
     .interval_ms = 1,
     .frequency = 0,
@@ -172,7 +174,7 @@ const ei_impulse_t impulse_1188579_1 = {
 
     .sensor = EI_CLASSIFIER_SENSOR_CAMERA,
     .fusion_string = "image",
-    .slice_size = (65536/4),
+    .slice_size = (16384/4),
     .slices_per_model_window = 4,
 
     .has_anomaly = EI_ANOMALY_TYPE_UNKNOWN,

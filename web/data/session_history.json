@@ -1,5 +1,21 @@
 [
   {
+    "session_id": 11,
+    "start_time": "23:42:06",
+    "end_time": "23:50:48",
+    "total_screws": 23,
+    "total_nuts": 4,
+    "total_items": 27
+  },
+  {
+    "session_id": 10,
+    "start_time": "23:37:24",
+    "end_time": "23:42:06",
+    "total_screws": 18,
+    "total_nuts": 0,
+    "total_items": 18
+  },
+  {
     "session_id": 9,
     "start_time": "23:37:08",
     "end_time": "23:37:24",

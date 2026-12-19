@@ -157,14 +157,17 @@ __attribute__((unused)) static void process_cubes(ei_impulse_result_t *result, s
         }
 
         bbs.push_back(sc);
+    }
 
+    // Emit bounding boxes AFTER all overlapping cubes have been merged into bbs
+    for (auto c : bbs) {
         ei_impulse_result_bounding_box_t tmp = {
-            .label = sc->label,
-            .x = (uint32_t)(sc->x * out_width_factor),
-            .y = (uint32_t)(sc->y * out_width_factor),
-            .width = (uint32_t)(sc->width * out_width_factor),
-            .height = (uint32_t)(sc->height * out_width_factor),
-            .value = sc->confidence
+            .label = c->label,
+            .x = (uint32_t)(c->x * out_width_factor),
+            .y = (uint32_t)(c->y * out_width_factor),
+            .width = (uint32_t)(c->width * out_width_factor),
+            .height = (uint32_t)(c->height * out_width_factor),
+            .value = c->confidence
         };
 
         results.push_back(tmp);

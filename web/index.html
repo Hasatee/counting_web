@@ -306,7 +306,7 @@
     <main class="container">
         <header>
             <h1>Hệ Thống Phân Loại &amp; Đếm Đối Tượng AI</h1>
-            <p class="subtitle">ESP32-S3 Edge AI · FOMO MobileNetV2 0.35 INT8 (256×256 → lưới 64×64 · &lt; 0.5s) · Camera 320×320</p>
+            <p class="subtitle">ESP32-S3 Edge AI · FOMO MobileNetV2 0.35 INT8 (128×128 Grayscale → lưới 64×64 · &lt; 0.5s) · Camera 320×320</p>
             <div>
                 <span id="conn_status" class="conn-bar conn-archive">
                     ☁️ Chế độ dữ liệu đồng bộ GitHub / Cloudflare
@@ -1067,6 +1067,7 @@
             await loadStaticArchive(candidates.length > 0);
         }
 
+        window.addEventListener("beforeunload", stopCameraFeed);
         initDashboard();
     </script>
 </body>

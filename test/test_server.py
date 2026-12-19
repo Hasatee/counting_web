@@ -965,6 +965,13 @@ class TestServerEndpoints(unittest.TestCase):
         finally:
             client_sock.close()
 
+    def test_sync_web_data_detects_model_from_sdk(self):
+        """sync_web_data.detect_model_description() phải đọc đúng độ phân giải và hệ màu từ model_variables.h."""
+        import sync_web_data
+        desc = sync_web_data.detect_model_description()
+        self.assertIn("128x128 Grayscale", desc)
+        self.assertIn("64x64", desc)
+
 
 if __name__ == "__main__":
     unittest.main()

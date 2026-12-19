@@ -1276,46 +1276,85 @@ __attribute__((unused)) int extract_image_features_quantized(signal_t *signal, m
 
     int16_t channel_count = strcmp(config.channels, "Grayscale") == 0 ? 1 : 3;
 
-    // Fast path for direct OV2640 RGB565 (big-endian) -> int8 RGB [-128..127] without float conversion (~2-3ms)
-    if (channel_count == 3 &&
-        &g_fast_rgb565_input_buf != nullptr &&
+    // Fast path for direct OV2640 RGB565 (big-endian) -> int8 RGB or Grayscale [-128..127] without float conversion (< 2ms)
+    if (&g_fast_rgb565_input_buf != nullptr &&
         g_fast_rgb565_input_buf != nullptr &&
         scale == 0.003921568859368563f &&
         zero_point == -128 &&
         image_scaling == EI_CLASSIFIER_IMAGE_SCALING_NONE)
     {
-        static bool lut_ready = false;
-        static int8_t r5_lut[32];
-        static int8_t g6_lut[64];
-        static int8_t b5_lut[32];
-        if (!lut_ready) {
-            for (int i = 0; i < 32; i++) {
-                int v = (i << 3) | (i >> 2);
-                r5_lut[i] = static_cast<int8_t>(v - 128);
-                b5_lut[i] = static_cast<int8_t>(v - 128);
-            }
-            for (int i = 0; i < 64; i++) {
-                int v = (i << 2) | (i >> 4);
-                g6_lut[i] = static_cast<int8_t>(v - 128);
-            }
-            lut_ready = true;
-        }
         const size_t total_pixels = signal->total_length;
-        if (total_pixels * 3 > output_matrix->rows * output_matrix->cols) {
-            EIDSP_ERR(EIDSP_MATRIX_SIZE_MISMATCH);
+        if (channel_count == 3) {
+            static bool lut_ready = false;
+            static int8_t r5_lut[32];
+            static int8_t g6_lut[64];
+            static int8_t b5_lut[32];
+            if (!lut_ready) {
+                for (int i = 0; i < 32; i++) {
+                    int v = (i << 3) | (i >> 2);
+                    r5_lut[i] = static_cast<int8_t>(v - 128);
+                    b5_lut[i] = static_cast<int8_t>(v - 128);
+                }
+                for (int i = 0; i < 64; i++) {
+                    int v = (i << 2) | (i >> 4);
+                    g6_lut[i] = static_cast<int8_t>(v - 128);
+                }
+                lut_ready = true;
+            }
+            if (total_pixels * 3 > output_matrix->rows * output_matrix->cols) {
+                EIDSP_ERR(EIDSP_MATRIX_SIZE_MISMATCH);
+            }
+            const uint8_t *src = g_fast_rgb565_input_buf;
+            int8_t *dst = output_matrix->buffer;
+            for (size_t i = 0; i < total_pixels; i++) {
+                uint8_t b0 = src[0];
+                uint8_t b1 = src[1];
+                src += 2;
+                dst[0] = r5_lut[b0 >> 3];
+                dst[1] = g6_lut[((b0 & 0x07) << 3) | (b1 >> 5)];
+                dst[2] = b5_lut[b1 & 0x1F];
+                dst += 3;
+            }
+            return EIDSP_OK;
         }
-        const uint8_t *src = g_fast_rgb565_input_buf;
-        int8_t *dst = output_matrix->buffer;
-        for (size_t i = 0; i < total_pixels; i++) {
-            uint8_t b0 = src[0];
-            uint8_t b1 = src[1];
-            src += 2;
-            dst[0] = r5_lut[b0 >> 3];
-            dst[1] = g6_lut[((b0 & 0x07) << 3) | (b1 >> 5)];
-            dst[2] = b5_lut[b1 & 0x1F];
-            dst += 3;
+        else if (channel_count == 1) {
+            static bool gray_lut_ready = false;
+            static int32_t r5_gray_lut[32];
+            static int32_t g6_gray_lut[64];
+            static int32_t b5_gray_lut[32];
+            if (!gray_lut_ready) {
+                const int32_t red_to_gray   = (int32_t)(0.299f * 65536.0f);
+                const int32_t green_to_gray = (int32_t)(0.587f * 65536.0f);
+                const int32_t blue_to_gray  = (int32_t)(0.114f * 65536.0f);
+                for (int i = 0; i < 32; i++) {
+                    int32_t v = (i << 3) | (i >> 2);
+                    r5_gray_lut[i] = red_to_gray * v;
+                    b5_gray_lut[i] = blue_to_gray * v;
+                }
+                for (int i = 0; i < 64; i++) {
+                    int32_t v = (i << 2) | (i >> 4);
+                    g6_gray_lut[i] = green_to_gray * v;
+                }
+                gray_lut_ready = true;
+            }
+            if (total_pixels > output_matrix->rows * output_matrix->cols) {
+                EIDSP_ERR(EIDSP_MATRIX_SIZE_MISMATCH);
+            }
+            const uint8_t *src = g_fast_rgb565_input_buf;
+            int8_t *dst = output_matrix->buffer;
+            for (size_t i = 0; i < total_pixels; i++) {
+                uint8_t b0 = src[0];
+                uint8_t b1 = src[1];
+                src += 2;
+                int32_t gray = ((r5_gray_lut[b0 >> 3] +
+                                 g6_gray_lut[((b0 & 0x07) << 3) | (b1 >> 5)] +
+                                 b5_gray_lut[b1 & 0x1F]) >> 16) - 128;
+                if (gray < -128) gray = -128;
+                else if (gray > 127) gray = 127;
+                dst[i] = static_cast<int8_t>(gray);
+            }
+            return EIDSP_OK;
         }
-        return EIDSP_OK;
     }
 
     size_t output_ix = 0;

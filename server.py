@@ -108,7 +108,14 @@ def _atomic_write_json(target_path: Path, payload, ensure_ascii: bool = True):
                 json.dump(payload, f, ensure_ascii=ensure_ascii, indent=2)
                 f.flush()
                 os.fsync(f.fileno())
-            os.replace(tmp_path, target_path)
+            for attempt in range(4):
+                try:
+                    os.replace(tmp_path, target_path)
+                    break
+                except PermissionError:
+                    if attempt == 3:
+                        raise
+                    time.sleep(0.02 * (attempt + 1))
         finally:
             if tmp_path.exists():
                 try:
@@ -214,8 +221,9 @@ def record_current_session_to_history():
 def append_event_log(ev):
     """Ghi sự kiện đếm nối tiếp vào tệp jsonl bền vững (không bị giới hạn 500 mục khi xuất CSV)."""
     try:
-        with open(EVENTS_FILE, "a", encoding="utf-8") as f:
-            f.write(json.dumps(ev, ensure_ascii=False) + "\n")
+        with file_io_lock:
+            with open(EVENTS_FILE, "a", encoding="utf-8") as f:
+                f.write(json.dumps(ev, ensure_ascii=False) + "\n")
     except Exception as e:
         print(f"[Sự kiện] Lỗi ghi {EVENTS_FILE.name}: {e}", flush=True)
 
@@ -1999,11 +2007,12 @@ def clear_history():
         session_start_dt = datetime.datetime.now()
         save_session_history()
         save_server_state()
-        if EVENTS_FILE.exists():
-            try:
-                EVENTS_FILE.unlink()
-            except Exception:
-                pass
+        with file_io_lock:
+            if EVENTS_FILE.exists():
+                try:
+                    EVENTS_FILE.unlink()
+                except Exception:
+                    pass
     return jsonify({"status": "ok", "message": "Đã xóa toàn bộ lịch sử thành công"}), 200
 
 @app.route('/export_csv', methods=['GET'])

@@ -1,14 +1,14 @@
 // ============================================================================
-// CHƯƠNG TRÌNH ESP32-S3 CAMERA TINYML (FOMO 256x256 RGB -> Lưới 64x64, AI < 0.5s)
-// - Model AI: Edge Impulse FOMO MobileNetV2 0.35 INT8 (256x256 -> lưới 64x64 FPN)
+// CHƯƠNG TRÌNH ESP32-S3 CAMERA TINYML (FOMO 128x128 Grayscale -> Lưới 64x64, AI < 0.5s)
+// - Model AI: Edge Impulse FOMO MobileNetV2 0.35 INT8 (tự động đọc kích thước & kênh từ SDK)
 // - Camera: OV2640 HVGA (480x320 RGB565 trong PSRAM) -> Center-Crop 320x320 sắc nét
 // - Tối ưu bộ nhớ & hiệu năng:
 //     + Persistent TFLite Micro Interpreter + ESP-NN S3 DRAM Scratchpad (2x32KB + 12KB)
 //     + Dual-Core Work-Stealing (Direct Task Notify) + Fused 1x1 Conv2D PIE SIMD ASM
 //     + DRAM Dual-Core ADD + 2x Fast ResizeNearestNeighbor + Softmax LUT (< 500ms/lần)
-//     + DSP RGB565 -> Int8 RGB trực tiếp qua LUT + Triple-Buffer Zero-Copy TCP Stream
+//     + DSP RGB565 -> Int8 RGB/Grayscale trực tiếp qua LUT + Triple-Buffer Zero-Copy TCP Stream
 // - Bất đồng bộ FreeRTOS (Tránh starvation Watchdog IDLE0, không ngắt luồng Web):
-//     + Core 1: AI Worker FOMO 256x256 phối hợp AI_Helper_C0 trên Core 0
+//     + Core 1: AI Worker FOMO phối hợp AI_Helper_C0 trên Core 0
 //     + Core 0: Camera Capture + TCP JPEG Streamer (320x320) + WiFi + LCD 1602 I2C
 // - Mạng: Hỗ trợ WiFiMulti tự động kết nối & UDP Auto-Discovery có chữ ký SHA-256
 // - Cổng Server: 5001 (TCP Stream), 5002 (UDP Discovery), 5000 (Flask Web)
@@ -310,9 +310,11 @@ void ei_free(void *ptr)
 
 // ----- CẤU HÌNH ĐỘ PHÂN GIẢI CAMERA & MÔ HÌNH AI -----
 
-// Độ phân giải ngõ vào mô hình Edge Impulse FOMO (FCN động: mặc định 256x256 -> lưới 32x32)
+// Độ phân giải ngõ vào mô hình Edge Impulse FOMO (đọc động từ model_metadata.h)
 #define AI_INPUT_W EI_CLASSIFIER_INPUT_WIDTH
 #define AI_INPUT_H EI_CLASSIFIER_INPUT_HEIGHT
+#define AI_INPUT_CHANNELS (EI_CLASSIFIER_NN_INPUT_FRAME_SIZE / EI_CLASSIFIER_RAW_SAMPLE_COUNT)
+#define AI_COLOR_MODE ((AI_INPUT_CHANNELS == 1) ? "Grayscale" : "RGB")
 #define AI_RGB565_SIZE (AI_INPUT_W * AI_INPUT_H * 2)
 
 // Độ phân giải Camera hiển thị trên Web & cấp cho AI (320x320 hình vuông 1:1 sắc nét)
@@ -1309,7 +1311,7 @@ void ai_worker_task(void *pvParameters)
                     if (bb.value < CONFIDENCE_THRESHOLD)
                         continue;
 
-                    // Quy đổi tọa độ từ không gian AI (256x256) sang khung hình hiển thị 320x320 (SCALE_AI_TO_CAM = 1.25f)
+                    // Quy đổi tọa độ từ không gian AI (AI_INPUT_W x AI_INPUT_H) sang khung hình hiển thị 320x320
                     float cx = (bb.x + bb.width / 2.0f) * SCALE_AI_TO_CAM;
                     float cy = (bb.y + bb.height / 2.0f) * SCALE_AI_TO_CAM;
 
@@ -1323,10 +1325,10 @@ void ai_worker_task(void *pvParameters)
                     {
                         temp_dets[det_cnt].x = cx;
                         temp_dets[det_cnt].y = cy;
-                        temp_dets[det_cnt].rx = (int)(bb.x * SCALE_AI_TO_CAM);
-                        temp_dets[det_cnt].ry = (int)(bb.y * SCALE_AI_TO_CAM);
-                        temp_dets[det_cnt].rw = (int)(bb.width * SCALE_AI_TO_CAM);
-                        temp_dets[det_cnt].rh = (int)(bb.height * SCALE_AI_TO_CAM);
+                        temp_dets[det_cnt].rx = (int)(bb.x * SCALE_AI_TO_CAM + 0.5f);
+                        temp_dets[det_cnt].ry = (int)(bb.y * SCALE_AI_TO_CAM + 0.5f);
+                        temp_dets[det_cnt].rw = (int)(bb.width * SCALE_AI_TO_CAM + 0.5f);
+                        temp_dets[det_cnt].rh = (int)(bb.height * SCALE_AI_TO_CAM + 0.5f);
                         temp_dets[det_cnt].type = t;
                         det_cnt++;
                     }
@@ -2135,12 +2137,13 @@ void setup()
     Serial.begin(115200);
     delay(500);
 
-    // 1. Kiểm tra phần cứng PSRAM bắt buộc cho Edge Impulse FOMO 256x256 RGB (lưới 64x64) + ESP-NN S3
+    // 1. Kiểm tra phần cứng PSRAM bắt buộc cho Edge Impulse FOMO + ESP-NN S3
     if (!psramInit() || !psramFound())
     {
         Serial.println("\n=======================================================");
         Serial.println("[LỖI FATAL] Không tìm thấy PSRAM trên ESP32-S3!");
-        Serial.println("[LỖI FATAL] Mô hình FOMO 256x256 RGB (lưới 64x64) + ESP-NN S3 yêu cầu Tensor Arena + bộ đệm camera trong PSRAM.");
+        Serial.printf("[LỖI FATAL] Mô hình FOMO %dx%d %s + ESP-NN S3 yêu cầu Tensor Arena + bộ đệm camera trong PSRAM.\n",
+                      AI_INPUT_W, AI_INPUT_H, AI_COLOR_MODE);
         Serial.println("[LỖI FATAL] Vui lòng sử dụng ESP32-S3 phiên bản có 8MB Octal PSRAM (N8R8 / N16R8)!");
         Serial.println("=======================================================\n");
         while (1)
@@ -2193,8 +2196,8 @@ void setup()
         while (1)
             delay(1000);
     }
-    Serial.printf("[Camera] Khởi tạo Camera THÀNH CÔNG (OV2640 HVGA 480x320 -> Center-Crop %dx%d RGB565 cho Web & AI %dx%d RGB)\n",
-                  CAM_W, CAM_H, AI_INPUT_W, AI_INPUT_H);
+    Serial.printf("[Camera] Khởi tạo Camera THÀNH CÔNG (OV2640 HVGA 480x320 -> Center-Crop %dx%d RGB565 cho Web & AI %dx%d %s)\n",
+                  CAM_W, CAM_H, AI_INPUT_W, AI_INPUT_H, AI_COLOR_MODE);
     Serial.printf("[Bộ nhớ] Sau khởi tạo Camera: Free PSRAM = %u KB | Free DRAM nội = %u KB\n",
                   (unsigned int)(ESP.getFreePsram() / 1024),
                   (unsigned int)(heap_caps_get_free_size(MALLOC_CAP_INTERNAL) / 1024));
