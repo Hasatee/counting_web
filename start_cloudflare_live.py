@@ -80,14 +80,19 @@ def http_get_json(url: str, timeout: float = 4.0) -> dict | None:
     return None
 
 
-def wait_for_tunnel_ready(tunnel_url: str, max_wait_s: float = 45.0) -> dict | None:
+def wait_for_tunnel_ready(tunnel_url: str, max_wait_s: float = 75.0) -> dict | None:
+    # Quick Tunnel (*.trycloudflare.com) can vai giay de ban ghi DNS lan truyen;
+    # cho 7s truoc luot truy van dau de tranh OS/ISP DNS luu cache NXDOMAIN (SOA TTL=60s).
+    if ".trycloudflare.com" in tunnel_url.lower():
+        print("[Cloudflare Live] Cho 7s de DNS Quick Tunnel lan truyen truoc khi kiem tra /health...", flush=True)
+        time.sleep(7.0)
     deadline = time.time() + max_wait_s
     health_url = tunnel_url.rstrip("/") + "/health"
     while time.time() < deadline:
         data = http_get_json(health_url, timeout=4.0)
         if data and data.get("service") == "esp32-screw-counter":
             return data
-        time.sleep(1.5)
+        time.sleep(3.0)
     return None
 
 
@@ -216,7 +221,7 @@ def main() -> int:
         print(f"\n[Cloudflare Live] Da nhan URL Tunnel: {url}", flush=True)
         print("[Cloudflare Live] Dang cho cloudflared dang ky ket noi edge va xac minh /health...", flush=True)
         registered_evt.wait(timeout=20.0)
-        remote_health = wait_for_tunnel_ready(url, max_wait_s=45.0)
+        remote_health = wait_for_tunnel_ready(url, max_wait_s=75.0)
         if remote_health:
             print(
                 f"[Cloudflare Live] Tunnel hoat dong TOT! ESP32 connected={remote_health.get('connected')}, "
@@ -226,14 +231,14 @@ def main() -> int:
             deployed = sync_and_deploy_web(url, skip_deploy=args.no_deploy)
         elif args.force_deploy:
             print(
-                "[Cloudflare Live] Canh bao: Chua kiem tra duoc /health qua tunnel trong 45s, "
+                "[Cloudflare Live] Canh bao: Chua kiem tra duoc /health qua tunnel trong 75s, "
                 "tiep tuc dong bo vi co --force-deploy...",
                 flush=True,
             )
             deployed = sync_and_deploy_web(url, skip_deploy=args.no_deploy)
         else:
             print(
-                "[Cloudflare Live] CANH BAO: Khong xac minh duoc /health qua tunnel trong 45s -> "
+                "[Cloudflare Live] CANH BAO: Khong xac minh duoc /health qua tunnel trong 75s -> "
                 "KHONG tu dong deploy URL loi len Cloudflare (dung --force-deploy neu muon bo qua).",
                 flush=True,
             )
