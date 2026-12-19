@@ -42,6 +42,7 @@
 #include "edge-impulse-sdk/classifier/ei_classifier_types.h"
 #include "edge-impulse-sdk/classifier/ei_nms.h"
 #include "edge-impulse-sdk/dsp/ei_vector.h"
+#include <cmath>
 #include <string>
 
 #ifdef EI_HAS_PADDLEOCR_DETECTOR
@@ -71,14 +72,14 @@ __attribute__((unused)) static bool ei_cube_check_overlap(ei_classifier_cube_t *
     // if we overlap, but the x of the new box is lower than the x of the current box
     if (x < c->x) {
         // update x to match new box and make width larger (by the diff between the boxes)
-        c->x = x;
         c->width += c->x - x;
+        c->x = x;
     }
     // if we overlap, but the y of the new box is lower than the y of the current box
     if (y < c->y) {
         // update y to match new box and make height larger (by the diff between the boxes)
-        c->y = y;
         c->height += c->y - y;
+        c->y = y;
     }
     // if we overlap, and x+width of the new box is higher than the x+width of the current box
     if (x + width > c->x + c->width) {
@@ -537,31 +538,303 @@ __attribute__((unused)) static EI_IMPULSE_ERROR process_fomo_i8(ei_impulse_handl
     const ei_impulse_t *impulse = handle->impulse;
     const ei_fill_result_fomo_i8_config_t *config = (ei_fill_result_fomo_i8_config_t*)config_ptr;
 
-    std::vector<ei_classifier_cube_t*> cubes;
-
-    int out_width_factor = impulse->input_width / config->out_width;
-
-    ei::matrix_i8_t* raw_output_mtx = NULL;
-    bool find_mtx_res = find_mtx_by_idx(result->_raw_outputs, &raw_output_mtx, input_block_id, impulse->output_tensors_size);
-    if (!find_mtx_res) {
+    const size_t grid_w = static_cast<size_t>(config->out_width);
+    const size_t grid_h = static_cast<size_t>(config->out_height);
+    const size_t num_classes = static_cast<size_t>(impulse->label_count) + 1;
+    if (grid_w == 0 || grid_h == 0 || num_classes < 2 || config->scale <= 0.0f) {
         return EI_IMPULSE_OUTPUT_TENSOR_NULL;
     }
 
-    for (size_t y = 0; y < config->out_width; y++) {
-        for (size_t x = 0; x < config->out_height; x++) {
-            size_t loc = ((y * config->out_height) + x) * (impulse->label_count + 1);
+    const float out_width_factor = static_cast<float>(impulse->input_width) / static_cast<float>(grid_w);
+    const float out_height_factor = static_cast<float>(impulse->input_height) / static_cast<float>(grid_h);
 
-            for (size_t ix = 1; ix < (size_t)impulse->label_count + 1; ix++) {
-                int8_t v = raw_output_mtx->buffer[loc+ix];
-                float vf = static_cast<float>(v - config->zero_point) * config->scale;
+    ei::matrix_i8_t* raw_output_mtx = NULL;
+    bool find_mtx_res = find_mtx_by_idx(result->_raw_outputs, &raw_output_mtx, input_block_id, impulse->output_tensors_size);
+    if (!find_mtx_res || !raw_output_mtx || !raw_output_mtx->buffer) {
+        return EI_IMPULSE_OUTPUT_TENSOR_NULL;
+    }
 
-                ei_handle_cube(&cubes, x, y, vf, impulse->categories[ix - 1], config->threshold);
+    const int8_t *buf = raw_output_mtx->buffer;
+    const int32_t zp = static_cast<int32_t>(config->zero_point);
+    const float inv_scale = 1.0f / config->scale;
+
+    auto prob_to_i8 = [&](float prob) -> int8_t {
+        int32_t v = static_cast<int32_t>(std::ceil(prob * inv_scale - 1e-6f)) + zp;
+        if (v < -128) v = -128;
+        if (v > 127) v = 127;
+        return static_cast<int8_t>(v);
+    };
+
+    const int8_t thresh_i8 = prob_to_i8(config->threshold);
+    // Loc nhieu don diem: dinh manh >= threshold+0.15 hoac co >= 2 o lan can 3x3 >= threshold-0.15
+    const float strong_prob = (config->threshold + 0.15f < 0.90f) ? (config->threshold + 0.15f) : config->threshold;
+    const float support_prob = (config->threshold > 0.15f) ? (config->threshold - 0.15f) : (config->threshold * 0.7f);
+    const int8_t strong_i8 = prob_to_i8(strong_prob);
+    const int8_t support_i8 = prob_to_i8(support_prob);
+
+    // 1. Quet 1 luot tim dinh cuc bo 3x3 (2D Local Maxima) bang so nguyen INT8 (0 cap phat heap)
+    struct FomoPeak {
+        uint16_t x;
+        uint16_t y;
+        uint8_t cls;
+        int8_t val;
+        int32_t sum3x3;
+    };
+    static constexpr size_t kMaxPeakCandidates = 128;
+    static constexpr size_t kMaxFinalDetections = 40;
+    FomoPeak candidates[kMaxPeakCandidates];
+    size_t cand_count = 0;
+
+    for (size_t y = 0; y < grid_h; y++) {
+        const size_t row_base = y * grid_w;
+        for (size_t x = 0; x < grid_w; x++) {
+            const int8_t *cell = buf + (row_base + x) * num_classes;
+
+            uint8_t best_cls = 0;
+            int8_t best_v = thresh_i8;
+            bool found = false;
+            for (size_t cls = 1; cls < num_classes; cls++) {
+                int8_t v = cell[cls];
+                if (v >= thresh_i8 && (!found || v > best_v)) {
+                    best_v = v;
+                    best_cls = static_cast<uint8_t>(cls);
+                    found = true;
+                }
+            }
+            if (!found || best_v <= cell[0]) {
+                continue;
+            }
+
+            // Kiem tra dinh cuc bo 3x3 cho cung lop best_cls (ho tro ca dinh phang bao hoa INT8 = 127)
+            bool is_peak = true;
+            int32_t sum3x3 = 0;
+            int support_cnt = 0;
+            const int iy0 = (y > 0) ? -1 : 0;
+            const int iy1 = (y + 1 < grid_h) ? 1 : 0;
+            const int ix0 = (x > 0) ? -1 : 0;
+            const int ix1 = (x + 1 < grid_w) ? 1 : 0;
+
+            for (int dy = iy0; dy <= iy1 && is_peak; dy++) {
+                const size_t ny_base = (y + dy) * grid_w;
+                for (int dx = ix0; dx <= ix1; dx++) {
+                    int8_t nv = buf[(ny_base + (x + dx)) * num_classes + best_cls];
+                    if (nv > best_v) {
+                        is_peak = false;
+                        break;
+                    }
+                    int32_t w = (dx == 0 && dy == 0) ? 4 : ((dx == 0 || dy == 0) ? 2 : 1);
+                    sum3x3 += w * (static_cast<int32_t>(nv) - zp);
+                    if (nv >= support_i8) {
+                        support_cnt++;
+                    }
+                }
+            }
+            if (!is_peak) {
+                continue;
+            }
+            // Bo nhieu 1 o yeu don doc khong co o ho tro xung quanh
+            if (best_v < strong_i8 && support_cnt < 2) {
+                continue;
+            }
+
+            FomoPeak pk = {
+                static_cast<uint16_t>(x),
+                static_cast<uint16_t>(y),
+                best_cls,
+                best_v,
+                sum3x3
+            };
+            if (cand_count < kMaxPeakCandidates) {
+                candidates[cand_count++] = pk;
+            } else {
+                size_t worst_idx = 0;
+                for (size_t k = 1; k < kMaxPeakCandidates; k++) {
+                    if (candidates[k].val < candidates[worst_idx].val ||
+                        (candidates[k].val == candidates[worst_idx].val &&
+                         candidates[k].sum3x3 < candidates[worst_idx].sum3x3)) {
+                        worst_idx = k;
+                    }
+                }
+                if (pk.val > candidates[worst_idx].val ||
+                    (pk.val == candidates[worst_idx].val && pk.sum3x3 > candidates[worst_idx].sum3x3)) {
+                    candidates[worst_idx] = pk;
+                }
             }
         }
     }
 
-    process_cubes(result, &cubes, out_width_factor, config->object_detection_count);
+    // 2. Sap xep giam dan theo (val, sum3x3) bang insertion sort sieu nhanh
+    for (size_t i = 1; i < cand_count; i++) {
+        FomoPeak key = candidates[i];
+        size_t j = i;
+        while (j > 0 &&
+               (candidates[j - 1].val < key.val ||
+                (candidates[j - 1].val == key.val && candidates[j - 1].sum3x3 < key.sum3x3))) {
+            candidates[j] = candidates[j - 1];
+            j--;
+        }
+        candidates[j] = key;
+    }
 
+    // 3. Peak NMS cung lop + noi suy trong tam sub-pixel 3x3 (do min toa do 1px tuong duong luoi 256x256)
+    struct KeptPeak {
+        float cx;
+        float cy;
+        uint8_t cls;
+    };
+    KeptPeak kept[kMaxFinalDetections];
+    size_t kept_count = 0;
+
+    // Ban kinh NMS theo o luoi: 3.2 o tren luoi 64x64 (~12.8px/256px = 16px/320px),
+    // khu triet de dinh phang 2x2/3x3 nhung van tach ro 2 con oc dat song song sat nhau.
+    const float nms_radius = (grid_w >= 64) ? (3.2f * static_cast<float>(grid_w) / 64.0f) : 2.2f;
+    const float nms_radius_sq = nms_radius * nms_radius;
+    const int32_t base_i32 = static_cast<int32_t>(support_i8) - 1;
+
+    static std::vector<ei_impulse_result_bounding_box_t> results;
+    results.clear();
+    if (results.capacity() < kMaxFinalDetections) {
+        results.reserve(kMaxFinalDetections);
+    }
+
+    for (size_t i = 0; i < cand_count && kept_count < kMaxFinalDetections; i++) {
+        const FomoPeak &c = candidates[i];
+
+        // Kiem tra nhanh NMS so bo
+        bool suppressed = false;
+        for (size_t k = 0; k < kept_count; k++) {
+            if (kept[k].cls != c.cls) continue;
+            float dx = static_cast<float>(c.x) - kept[k].cx;
+            float dy = static_cast<float>(c.y) - kept[k].cy;
+            if (dx * dx + dy * dy < nms_radius_sq) {
+                suppressed = true;
+                break;
+            }
+        }
+        if (suppressed) {
+            continue;
+        }
+
+        // Noi suy trong tam sub-pixel 3x3 (trong so binh phuong giup bam chinh xac dinh vat the, tranh lech do vat ke ben)
+        float sum_w = 0.0f;
+        float sum_wx = 0.0f;
+        float sum_wy = 0.0f;
+        const int iy0 = (c.y > 0) ? -1 : 0;
+        const int iy1 = (static_cast<size_t>(c.y) + 1 < grid_h) ? 1 : 0;
+        const int ix0 = (c.x > 0) ? -1 : 0;
+        const int ix1 = (static_cast<size_t>(c.x) + 1 < grid_w) ? 1 : 0;
+
+        for (int dy = iy0; dy <= iy1; dy++) {
+            const size_t ny = static_cast<size_t>(static_cast<int>(c.y) + dy);
+            const size_t ny_base = ny * grid_w;
+            for (int dx = ix0; dx <= ix1; dx++) {
+                const size_t nx = static_cast<size_t>(static_cast<int>(c.x) + dx);
+                int8_t nv = buf[(ny_base + nx) * num_classes + c.cls];
+                if (nv >= support_i8) {
+                    float w = static_cast<float>(static_cast<int32_t>(nv) - base_i32);
+                    w *= w;
+                    sum_w += w;
+                    sum_wx += w * static_cast<float>(nx);
+                    sum_wy += w * static_cast<float>(ny);
+                }
+            }
+        }
+
+        const float cx_grid = (sum_w > 0.0f) ? (sum_wx / sum_w) : static_cast<float>(c.x);
+        const float cy_grid = (sum_w > 0.0f) ? (sum_wy / sum_w) : static_cast<float>(c.y);
+
+        // Kiem tra lai NMS bang toa do sub-pixel da tinh chinh
+        for (size_t k = 0; k < kept_count; k++) {
+            if (kept[k].cls != c.cls) continue;
+            float dx = cx_grid - kept[k].cx;
+            float dy = cy_grid - kept[k].cy;
+            if (dx * dx + dy * dy < nms_radius_sq) {
+                suppressed = true;
+                break;
+            }
+        }
+        if (suppressed) {
+            continue;
+        }
+
+        kept[kept_count++] = { cx_grid, cy_grid, c.cls };
+
+        // Uoc luong kich thuoc cuc bo doc 4 huong (khong vuot qua thung lung sang vat the ke ben)
+        auto walk_extent = [&](int step_x, int step_y) -> int {
+            int ext = 0;
+            int8_t prev = c.val;
+            for (int step = 1; step <= 2; step++) {
+                int nx = static_cast<int>(c.x) + step * step_x;
+                int ny = static_cast<int>(c.y) + step * step_y;
+                if (nx < 0 || ny < 0 || static_cast<size_t>(nx) >= grid_w || static_cast<size_t>(ny) >= grid_h) {
+                    break;
+                }
+                int8_t nv = buf[(static_cast<size_t>(ny) * grid_w + static_cast<size_t>(nx)) * num_classes + c.cls];
+                if (nv < thresh_i8 || nv > prev) {
+                    break;
+                }
+                prev = nv;
+                ext = step;
+            }
+            return ext;
+        };
+
+        int ext_l = walk_extent(-1, 0);
+        int ext_r = walk_extent(1, 0);
+        int ext_u = walk_extent(0, -1);
+        int ext_d = walk_extent(0, 1);
+
+        float bw_px = static_cast<float>(ext_l + ext_r + 1) * out_width_factor;
+        float bh_px = static_cast<float>(ext_u + ext_d + 1) * out_height_factor;
+        if (bw_px < out_width_factor) bw_px = out_width_factor;
+        if (bh_px < out_height_factor) bh_px = out_height_factor;
+        if (bw_px > 24.0f) bw_px = 24.0f;
+        if (bh_px > 24.0f) bh_px = 24.0f;
+
+        // Quy doi tam sub-pixel sang khong gian 256x256 voi do chinh xac tung pixel (1px)
+        const float cx_px = (cx_grid + 0.5f) * out_width_factor;
+        const float cy_px = (cy_grid + 0.5f) * out_height_factor;
+        int32_t bw_i = static_cast<int32_t>(bw_px + 0.5f);
+        int32_t bh_i = static_cast<int32_t>(bh_px + 0.5f);
+        if (bw_i < 1) bw_i = 1;
+        if (bh_i < 1) bh_i = 1;
+
+        int32_t bx = static_cast<int32_t>(cx_px - static_cast<float>(bw_i) * 0.5f + 0.5f);
+        int32_t by = static_cast<int32_t>(cy_px - static_cast<float>(bh_i) * 0.5f + 0.5f);
+        const int32_t max_w = static_cast<int32_t>(impulse->input_width);
+        const int32_t max_h = static_cast<int32_t>(impulse->input_height);
+        if (bx < 0) bx = 0;
+        if (by < 0) by = 0;
+        if (bx >= max_w) bx = max_w - 1;
+        if (by >= max_h) by = max_h - 1;
+        if (bx + bw_i > max_w) bw_i = max_w - bx;
+        if (by + bh_i > max_h) bh_i = max_h - by;
+
+        ei_impulse_result_bounding_box_t bb;
+        bb.label = impulse->categories[c.cls - 1];
+        bb.x = static_cast<uint32_t>(bx);
+        bb.y = static_cast<uint32_t>(by);
+        bb.width = static_cast<uint32_t>(bw_i);
+        bb.height = static_cast<uint32_t>(bh_i);
+        bb.value = static_cast<float>(static_cast<int32_t>(c.val) - zp) * config->scale;
+        results.push_back(bb);
+    }
+
+    const uint32_t added_boxes_count = static_cast<uint32_t>(results.size());
+    if (added_boxes_count < config->object_detection_count) {
+        results.resize(config->object_detection_count);
+        for (size_t ix = added_boxes_count; ix < config->object_detection_count; ix++) {
+            results[ix].label = nullptr;
+            results[ix].x = 0;
+            results[ix].y = 0;
+            results[ix].width = 0;
+            results[ix].height = 0;
+            results[ix].value = 0.0f;
+        }
+    }
+
+    result->bounding_boxes = results.data();
+    result->bounding_boxes_count = added_boxes_count;
     return EI_IMPULSE_OK;
 #else
     return EI_IMPULSE_LAST_LAYER_NOT_AVAILABLE;
