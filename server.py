@@ -1264,7 +1264,7 @@ INDEX_HTML = """
                         const aiEl = document.getElementById('ai_time');
                         const aiBadge = document.getElementById('ai_badge');
                         aiEl.innerText = d.ai_time_ms;
-                        if (d.ai_time_ms > 0 && d.ai_time_ms < 1000) {
+                        if (d.ai_time_ms > 0 && d.ai_time_ms < 500) {
                             aiBadge.style.color = '#4ade80';
                             aiBadge.style.borderColor = 'rgba(74, 222, 128, 0.4)';
                         } else if (d.ai_time_ms === 0) {

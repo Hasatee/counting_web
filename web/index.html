@@ -306,7 +306,7 @@
     <main class="container">
         <header>
             <h1>Hệ Thống Phân Loại &amp; Đếm Đối Tượng AI</h1>
-            <p class="subtitle">ESP32-S3 Edge AI · FOMO MobileNetV2 0.35 INT8 (256×256 → lưới 64×64 + Peak NMS sub-pixel 256×256 · &lt; 1s) · Camera 320×320</p>
+            <p class="subtitle">ESP32-S3 Edge AI · FOMO MobileNetV2 0.35 INT8 (256×256 → lưới 64×64 · &lt; 0.5s) · Camera 320×320</p>
             <div>
                 <span id="conn_status" class="conn-bar conn-archive">
                     ☁️ Chế độ dữ liệu đồng bộ GitHub / Cloudflare
@@ -613,7 +613,7 @@
                     document.getElementById("tn_val").textContent = String(s.history_total_nuts ?? 0);
                     document.getElementById("ts_label").textContent = "Tổng Screws (lịch sử phiên)";
                     document.getElementById("tn_label").textContent = "Tổng Nuts (lịch sử phiên)";
-                    document.getElementById("ai_time").textContent = "< 1000";
+                    document.getElementById("ai_time").textContent = "< 500";
                     elConn.className = "conn-bar conn-archive";
                     elConn.textContent = offlineHint
                         ? "☁️ Dữ liệu đồng bộ (Camera hiện offline · cập nhật " + (s.updated_at || "--") + ")"
@@ -872,7 +872,7 @@
                 document.getElementById("stream_lat").textContent = (d.connected && d.frame_age_ms != null) ? String(d.frame_age_ms) : "--";
 
                 const aiBadge = document.getElementById("ai_badge");
-                aiBadge.style.color = (d.connected && d.ai_time_ms > 0 && d.ai_time_ms < 1000) ? "#4ade80" : "#fbbf24";
+                aiBadge.style.color = (d.connected && d.ai_time_ms > 0 && d.ai_time_ms < 500) ? "#4ade80" : "#fbbf24";
 
                 if (d.connected) {
                     elConn.className = "conn-bar conn-live";

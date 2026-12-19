@@ -1,11 +1,11 @@
 // ============================================================================
-// CHƯƠNG TRÌNH ESP32-S3 CAMERA TINYML (FOMO 256x256 RGB -> Lưới 64x64 + Peak NMS Sub-pixel 256x256, AI < 1s)
-// - Model AI: Edge Impulse FOMO MobileNetV2 0.35 INT8 (256x256 -> lưới 64x64 FPN + 2D Peak NMS sub-pixel 1px)
+// CHƯƠNG TRÌNH ESP32-S3 CAMERA TINYML (FOMO 256x256 RGB -> Lưới 64x64, AI < 0.5s)
+// - Model AI: Edge Impulse FOMO MobileNetV2 0.35 INT8 (256x256 -> lưới 64x64 FPN)
 // - Camera: OV2640 HVGA (480x320 RGB565 trong PSRAM) -> Center-Crop 320x320 sắc nét
 // - Tối ưu bộ nhớ & hiệu năng:
 //     + Persistent TFLite Micro Interpreter + ESP-NN S3 DRAM Scratchpad (2x32KB + 12KB)
 //     + Dual-Core Work-Stealing (Direct Task Notify) + Fused 1x1 Conv2D PIE SIMD ASM
-//     + DRAM Dual-Core ADD + 2x Fast ResizeNearestNeighbor + Softmax LUT + Zero-Heap Peak NMS (< 1000ms/lần)
+//     + DRAM Dual-Core ADD + 2x Fast ResizeNearestNeighbor + Softmax LUT (< 500ms/lần)
 //     + DSP RGB565 -> Int8 RGB trực tiếp qua LUT + Triple-Buffer Zero-Copy TCP Stream
 // - Bất đồng bộ FreeRTOS (Tránh starvation Watchdog IDLE0, không ngắt luồng Web):
 //     + Core 1: AI Worker FOMO 256x256 phối hợp AI_Helper_C0 trên Core 0
@@ -310,7 +310,7 @@ void ei_free(void *ptr)
 
 // ----- CẤU HÌNH ĐỘ PHÂN GIẢI CAMERA & MÔ HÌNH AI -----
 
-// Độ phân giải ngõ vào mô hình Edge Impulse FOMO (256x256 RGB -> lưới 64x64 FPN + Peak NMS sub-pixel 256x256)
+// Độ phân giải ngõ vào mô hình Edge Impulse FOMO (FCN động: mặc định 256x256 -> lưới 32x32)
 #define AI_INPUT_W EI_CLASSIFIER_INPUT_WIDTH
 #define AI_INPUT_H EI_CLASSIFIER_INPUT_HEIGHT
 #define AI_RGB565_SIZE (AI_INPUT_W * AI_INPUT_H * 2)
@@ -1182,9 +1182,9 @@ void ai_worker_task(void *pvParameters)
                 if (millis() - last_ai_log >= 2000)
                 {
                     last_ai_log = millis();
-                    Serial.printf("[AI Timing] Tong: %u ms (DSP: %d ms, NN: %d ms, Post: %d ms) - < 1000ms: %s | Free PSRAM: %u KB | Free DRAM: %u KB\n",
+                    Serial.printf("[AI Timing] Tong: %u ms (DSP: %d ms, NN: %d ms, Post: %d ms) - < 500ms: %s | Free PSRAM: %u KB | Free DRAM: %u KB\n",
                                   t_total, result.timing.dsp, result.timing.classification, result.timing.postprocessing,
-                                  t_total < 1000 ? "DAT" : "CHUA DAT",
+                                  t_total < 500 ? "DAT" : "CHUA DAT",
                                   (unsigned int)(ESP.getFreePsram() / 1024),
                                   (unsigned int)(heap_caps_get_free_size(MALLOC_CAP_INTERNAL) / 1024));
                 }
@@ -2110,7 +2110,7 @@ void setup()
     // Khởi tạo DRAM Scratchpad & Dual-Core Work-Stealing TRƯỚC khi tạo AI Worker Task
     esp_nn_dualcore_init();
 
-    // 1. Core 1 (ĐỘC QUYỀN 100%) - AI Worker Task: Suy luận FOMO với ESP-NN S3 SIMD + Dual-Core (< 1000ms)
+    // 1. Core 1 (ĐỘC QUYỀN 100%) - AI Worker Task: Suy luận FOMO với ESP-NN S3 SIMD + Dual-Core (< 500ms)
     // Cô lập hoàn toàn khỏi Camera/WiFi trên Core 0 giúp tránh xóa Cache L1 32KB và tối đa tốc độ suy luận
     xTaskCreatePinnedToCore(
         ai_worker_task,

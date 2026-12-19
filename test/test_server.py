@@ -853,7 +853,7 @@ class TestServerEndpoints(unittest.TestCase):
         self.assertEqual(persisted["last_active_counts"]["tn"], 60)
 
     def test_web_camera_320x320_and_latency_threshold(self):
-        """Kiểm tra placeholder và giao diện Web hỗ trợ độ phân giải 320x320 và ngưỡng độ trễ AI < 1000ms (1s)."""
+        """Kiểm tra placeholder và giao diện Web hỗ trợ độ phân giải 320x320 và ngưỡng độ trễ AI < 500ms."""
         from PIL import Image
         im = Image.open(io.BytesIO(server.PLACEHOLDER_FRAME))
         self.assertEqual(im.size, (320, 320))
@@ -863,7 +863,7 @@ class TestServerEndpoints(unittest.TestCase):
         html = resp.data.decode("utf-8")
         self.assertIn('width="320" height="320"', html)
         self.assertIn("320×320", html)
-        self.assertIn("d.ai_time_ms < 1000", html)
+        self.assertIn("d.ai_time_ms < 500", html)
 
     def test_mjpeg_keeps_frame_while_connected_no_placeholder_flash(self):
         """Khi ESP32 vẫn đang kết nối, luồng MJPEG giữ khung hình cuối cùng và không nháy placeholder mất kết nối."""
