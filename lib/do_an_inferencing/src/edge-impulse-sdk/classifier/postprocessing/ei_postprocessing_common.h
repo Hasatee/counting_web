@@ -71,14 +71,14 @@ __attribute__((unused)) static bool ei_cube_check_overlap(ei_classifier_cube_t *
     // if we overlap, but the x of the new box is lower than the x of the current box
     if (x < c->x) {
         // update x to match new box and make width larger (by the diff between the boxes)
-        c->x = x;
         c->width += c->x - x;
+        c->x = x;
     }
     // if we overlap, but the y of the new box is lower than the y of the current box
     if (y < c->y) {
         // update y to match new box and make height larger (by the diff between the boxes)
-        c->y = y;
         c->height += c->y - y;
+        c->y = y;
     }
     // if we overlap, and x+width of the new box is higher than the x+width of the current box
     if (x + width > c->x + c->width) {

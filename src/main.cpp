@@ -514,8 +514,11 @@ struct TrackedObject
     int id;
     float x;
     float y;
+    float fx, fy, fw, fh; // Tọa độ & kích thước khung đã làm mượt (chống rung khi vật đứng yên)
     int rx, ry, rw, rh;
     int disappeared;
+    uint8_t seen_frames;  // Số khung liên tiếp nhìn thấy (xác nhận >= 2 khung để chống đếm ảo 1 khung nhiễu)
+    bool counted;         // Đã cộng vào tổng bộ đếm hay chưa
     bool matched;
 };
 
@@ -524,6 +527,7 @@ struct TrackedObject
 #define DIST_THRESHOLD 55.0f
 #define DIST_THRESHOLD_SQ (DIST_THRESHOLD * DIST_THRESHOLD) // 3025.0f
 #define MAX_DISAPPEARED 5
+#define MIN_CONFIRM_FRAMES 2
 
 TrackedObject tracked_screws[MAX_TRACKED];
 int tracked_screws_count = 0;
@@ -543,8 +547,8 @@ struct DormantTrack
     uint32_t expire_ms;
 };
 #define MAX_DORMANT 40
-#define DORMANT_LIFETIME_MS 2500      // Giữ vết 2.5 giây khi vật thể bị che khuất tạm thời
-#define DORMANT_DIST_THRESHOLD 36.0f  // Bán kính hẹp (36px/320px) để không nuốt vít mới đặt song song kế bên
+#define DORMANT_LIFETIME_MS 4000      // Giữ vết 4.0 giây khi vật thể bị che khuất/chói sáng tạm thời
+#define DORMANT_DIST_THRESHOLD 40.0f  // Bán kính 40px/320px để chống đếm trùng mà không nuốt vít đặt song song kế bên
 static DormantTrack dormant_tracks[MAX_DORMANT];
 static int dormant_count = 0;
 
@@ -978,14 +982,63 @@ static void updateClassTracks(const Detection *dets, int det_cnt, uint8_t obj_ty
             break;
 
         det_matched[best_d] = true;
-        tracks[best_t].x = dets[best_d].x;
-        tracks[best_t].y = dets[best_d].y;
-        tracks[best_t].rx = dets[best_d].rx;
-        tracks[best_t].ry = dets[best_d].ry;
-        tracks[best_t].rw = dets[best_d].rw;
-        tracks[best_t].rh = dets[best_d].rh;
-        tracks[best_t].disappeared = 0;
-        tracks[best_t].matched = true;
+        TrackedObject &tr = tracks[best_t];
+        const Detection &dt = dets[best_d];
+
+        // Làm mượt khung thích nghi (Deadband + EMA): giữ khung đứng im khi vít đứng yên, bám nhanh khi vít di chuyển
+        float dx = dt.x - tr.x;
+        float dy = dt.y - tr.y;
+        float move_sq = dx * dx + dy * dy;
+        float drx = fabsf((float)dt.rx - tr.fx);
+        float dry = fabsf((float)dt.ry - tr.fy);
+        float drw = fabsf((float)dt.rw - tr.fw);
+        float drh = fabsf((float)dt.rh - tr.fh);
+
+        if (move_sq <= 36.0f && drx <= 8.0f && dry <= 8.0f && drw <= 10.0f && drh <= 10.0f)
+        {
+            // Trong vùng chết rung ±1..1.5 ô lưới (6px): giữ yên khung hiển thị, chỉ trôi siêu nhẹ tâm nội bộ
+            const float a_idle = 0.12f;
+            tr.x += a_idle * dx;
+            tr.y += a_idle * dy;
+            tr.fx += a_idle * ((float)dt.rx - tr.fx);
+            tr.fy += a_idle * ((float)dt.ry - tr.fy);
+            tr.fw += a_idle * ((float)dt.rw - tr.fw);
+            tr.fh += a_idle * ((float)dt.rh - tr.fh);
+            if (fabsf(tr.fx - (float)tr.rx) >= 4.0f || fabsf(tr.fy - (float)tr.ry) >= 4.0f ||
+                fabsf(tr.fw - (float)tr.rw) >= 5.0f || fabsf(tr.fh - (float)tr.rh) >= 5.0f)
+            {
+                tr.rx = (int)(tr.fx + 0.5f);
+                tr.ry = (int)(tr.fy + 0.5f);
+                tr.rw = (int)(tr.fw + 0.5f);
+                tr.rh = (int)(tr.fh + 0.5f);
+            }
+        }
+        else
+        {
+            // Dịch chuyển nhỏ (6..12px) làm mượt vừa; dịch chuyển thật (>12px) bám nhanh tức thì
+            float alpha = (move_sq > 144.0f) ? 0.85f : 0.35f;
+            tr.x += alpha * dx;
+            tr.y += alpha * dy;
+            tr.fx += alpha * ((float)dt.rx - tr.fx);
+            tr.fy += alpha * ((float)dt.ry - tr.fy);
+            tr.fw += alpha * ((float)dt.rw - tr.fw);
+            tr.fh += alpha * ((float)dt.rh - tr.fh);
+            tr.rx = (int)(tr.fx + 0.5f);
+            tr.ry = (int)(tr.fy + 0.5f);
+            tr.rw = (int)(tr.fw + 0.5f);
+            tr.rh = (int)(tr.fh + 0.5f);
+        }
+
+        tr.disappeared = 0;
+        tr.matched = true;
+        if (tr.seen_frames < 255)
+            tr.seen_frames++;
+        if (!tr.counted && tr.seen_frames >= MIN_CONFIRM_FRAMES)
+        {
+            tr.counted = true;
+            tr.id = ++id_counter;
+            total_counter++;
+        }
     }
 
     // 2. Ghép các phát hiện chưa khớp vào vết ngủ đông gần nhất trong bán kính hẹp (DORMANT_DIST_THRESHOLD)
@@ -1028,17 +1081,23 @@ static void updateClassTracks(const Detection *dets, int det_cnt, uint8_t obj_ty
                 .id = dormant_tracks[best_m].id,
                 .x = dets[best_d].x,
                 .y = dets[best_d].y,
+                .fx = (float)dets[best_d].rx,
+                .fy = (float)dets[best_d].ry,
+                .fw = (float)dets[best_d].rw,
+                .fh = (float)dets[best_d].rh,
                 .rx = dets[best_d].rx,
                 .ry = dets[best_d].ry,
                 .rw = dets[best_d].rw,
                 .rh = dets[best_d].rh,
                 .disappeared = 0,
+                .seen_frames = MIN_CONFIRM_FRAMES,
+                .counted = true,
                 .matched = true};
         }
         dormant_tracks[best_m] = dormant_tracks[--dormant_count];
     }
 
-    // 3. Các phát hiện còn lại là đối tượng mới thực sự -> tạo track mới & cộng bộ đếm
+    // 3. Các phát hiện mới -> tạo track chờ xác nhận (cộng bộ đếm khi xuất hiện ổn định >= MIN_CONFIRM_FRAMES)
     for (int d = 0; d < det_cnt; d++)
     {
         if (det_matched[d])
@@ -1046,25 +1105,39 @@ static void updateClassTracks(const Detection *dets, int det_cnt, uint8_t obj_ty
         if (tracks_count < MAX_TRACKED)
         {
             tracks[tracks_count++] = {
-                .id = ++id_counter,
+                .id = 0,
                 .x = dets[d].x,
                 .y = dets[d].y,
+                .fx = (float)dets[d].rx,
+                .fy = (float)dets[d].ry,
+                .fw = (float)dets[d].rw,
+                .fh = (float)dets[d].rh,
                 .rx = dets[d].rx,
                 .ry = dets[d].ry,
                 .rw = dets[d].rw,
                 .rh = dets[d].rh,
                 .disappeared = 0,
+                .seen_frames = 1,
+                .counted = false,
                 .matched = true};
-            total_counter++;
         }
     }
 
-    // 4. Đưa các track mất dấu quá MAX_DISAPPEARED vào dormant_tracks
+    // 4. Loại bỏ nhiễu 1 khung chưa xác nhận; đưa các track đã xác nhận mất dấu quá MAX_DISAPPEARED vào dormant_tracks
     int new_count = 0;
     for (int t = 0; t < tracks_count; t++)
     {
         if (!tracks[t].matched)
             tracks[t].disappeared++;
+        if (!tracks[t].counted)
+        {
+            // Track chưa xác nhận nếu biến mất ngay ở khung sau thì bỏ luôn (nhiễu 1 khung)
+            if (tracks[t].disappeared == 0)
+            {
+                tracks[new_count++] = tracks[t];
+            }
+            continue;
+        }
         if (tracks[t].disappeared <= MAX_DISAPPEARED)
         {
             tracks[new_count++] = tracks[t];
@@ -1080,6 +1153,21 @@ static void updateClassTracks(const Detection *dets, int det_cnt, uint8_t obj_ty
         }
     }
     tracks_count = new_count;
+}
+
+static bool hasUnconfirmedTracks()
+{
+    for (int i = 0; i < tracked_screws_count; i++)
+    {
+        if (!tracked_screws[i].counted)
+            return true;
+    }
+    for (int i = 0; i < tracked_nuts_count; i++)
+    {
+        if (!tracked_nuts[i].counted)
+            return true;
+    }
+    return false;
 }
 
 void processTrackingDetections(const Detection *dets, int det_cnt)
@@ -1098,9 +1186,6 @@ void processTrackingDetections(const Detection *dets, int det_cnt)
             det_nuts[det_nuts_cnt++] = dets[i];
     }
 
-    currentScrew = det_screws_cnt;
-    currentNuts = det_nuts_cnt;
-
     uint32_t now_ms = millis();
 
     // Dọn dẹp vết lưu tạm quá hạn (an toàn tràn số 32-bit millis())
@@ -1116,6 +1201,22 @@ void processTrackingDetections(const Detection *dets, int det_cnt)
 
     updateClassTracks(det_screws, det_screws_cnt, 1, tracked_screws, tracked_screws_count, screw_id_counter, total_screw, now_ms);
     updateClassTracks(det_nuts, det_nuts_cnt, 2, tracked_nuts, tracked_nuts_count, nuts_id_counter, total_nuts, now_ms);
+
+    // Đếm số vật đang hiển thị đã xác nhận (đồng bộ tuyệt đối với khung vẽ và tổng bộ đếm, chống nháy nhiễu 1 khung)
+    int cur_s = 0;
+    for (int i = 0; i < tracked_screws_count; i++)
+    {
+        if (tracked_screws[i].counted && tracked_screws[i].disappeared == 0)
+            cur_s++;
+    }
+    int cur_n = 0;
+    for (int i = 0; i < tracked_nuts_count; i++)
+    {
+        if (tracked_nuts[i].counted && tracked_nuts[i].disappeared == 0)
+            cur_n++;
+    }
+    currentScrew = cur_s;
+    currentNuts = cur_n;
 }
 
 // ----- TRÍCH XUẤT ĐẶC TRƯNG FALLBACK TỪ g_fast_rgb565_input_buf (320x320 RGB) CHO FOMO -----
@@ -1343,21 +1444,22 @@ void camera_stream_task(void *pvParameters)
         // Trả buffer phần cứng camera ngay lập tức để tránh đầy hàng đợi DMA
         esp_camera_fb_return(live_fb);
 
-        // 2. Kích hoạt AI thông minh: phản hồi TỨC THỜI (0ms chờ vòng cũ) khi có vật thể vào/ra khung hình,
-        //    vẫn duy trì lượt kiểm tra định kỳ mỗi 800ms khi khung cảnh đứng yên để không bao giờ bỏ sót.
+        // 2. Kích hoạt AI thông minh: phản hồi TỨC THỜI khi có vật thể vào/ra hoặc chờ xác nhận khung 2,
+        //    giãn chu kỳ kiểm tra tĩnh lên 2000ms khi cảnh đứng yên để khung đứng im & giảm rung do đèn 50Hz.
         if (!g_ai_worker_busy && g_fast_rgb565_input_buf && g_rgb_write_buf)
         {
             uint32_t now_t = millis();
             int diff_pts = computeSceneChangeScore(g_rgb_write_buf);
-            bool motion_detected = (diff_pts >= 4);
-            bool heartbeat_due = (last_ai_trigger_ms == 0) || (now_t - last_ai_trigger_ms >= 800);
+            bool motion_detected = (diff_pts >= 5);
+            bool need_confirm = hasUnconfirmedTracks();
+            bool heartbeat_due = (last_ai_trigger_ms == 0) || (now_t - last_ai_trigger_ms >= 2000);
 
             if (motion_detected)
             {
                 settle_ai_runs = 2;
             }
 
-            if (motion_detected || settle_ai_runs > 0 || heartbeat_due)
+            if (motion_detected || need_confirm || settle_ai_runs > 0 || heartbeat_due)
             {
                 if (!motion_detected && settle_ai_runs > 0)
                 {
@@ -1395,12 +1497,12 @@ void camera_stream_task(void *pvParameters)
             }
         }
 
-        // 4. Vẽ Bounding Box sắc nét trên khung hình 320x320 RGB565 (chỉ vẽ vật thể vừa xác nhận ở lần AI mới nhất -> không bị lưu ảnh bóng ma)
+        // 4. Vẽ Bounding Box sắc nét trên khung hình 320x320 RGB565 (chỉ vẽ vật thể đã xác nhận -> không nháy nhiễu 1 khung)
         if (g_rgb_write_buf)
         {
             for (int i = 0; i < tracked_screws_count; i++)
             {
-                if (tracked_screws[i].disappeared == 0 && tracked_screws[i].rw > 0 && tracked_screws[i].rh > 0)
+                if (tracked_screws[i].counted && tracked_screws[i].disappeared == 0 && tracked_screws[i].rw > 0 && tracked_screws[i].rh > 0)
                 {
                     drawRectangle(g_rgb_write_buf, CAM_W, CAM_H,
                                   tracked_screws[i].rx, tracked_screws[i].ry,
@@ -1411,7 +1513,7 @@ void camera_stream_task(void *pvParameters)
 
             for (int i = 0; i < tracked_nuts_count; i++)
             {
-                if (tracked_nuts[i].disappeared == 0 && tracked_nuts[i].rw > 0 && tracked_nuts[i].rh > 0)
+                if (tracked_nuts[i].counted && tracked_nuts[i].disappeared == 0 && tracked_nuts[i].rw > 0 && tracked_nuts[i].rh > 0)
                 {
                     drawRectangle(g_rgb_write_buf, CAM_W, CAM_H,
                                   tracked_nuts[i].rx, tracked_nuts[i].ry,
@@ -1929,15 +2031,17 @@ bool initCamera()
     {
         // Tinh chỉnh CLKRC (Bank 1, reg 0x11) clk_div=3 giúp OV2640 HVGA đạt ~14 FPS mượt mà mà ít chiếm băng thông PSRAM
         s->set_reg(s, 0x111, 0x3F, 3);
-        s->set_brightness(s, 1);    // Tăng sáng (+1)
+        s->set_brightness(s, 0);    // Giảm về 0 tránh cháy trắng/lóa sáng nền & ren vít
         s->set_contrast(s, 1);      // Tăng tương phản (+1) tách rõ các rãnh ren ốc
-        s->set_saturation(s, 2);    // Tăng độ bão hòa màu sắc tươi sáng (+2)
+        s->set_saturation(s, 1);    // Độ bão hòa vừa (+1) hạn chế nhiễu màu AWB
         s->set_special_effect(s, 0);// 0: Màu tự nhiên (RGB Color), không đen trắng
         s->set_whitebal(s, 1);      // Tự động cân bằng trắng
         s->set_awb_gain(s, 1);      // Tự động điều chỉnh Gain AWB
         s->set_wb_mode(s, 0);       // Chế độ AWB tự động
         s->set_gain_ctrl(s, 1);     // Auto Gain Control
         s->set_exposure_ctrl(s, 1); // Auto Exposure Control
+        s->set_aec2(s, 1);          // Bật DSP AEC2 giúp phơi sáng ổn định hơn dưới đèn trong nhà
+        s->set_ae_level(s, -1);     // Hạ nhẹ phơi sáng (-1) chống cháy trắng đốm lóa giữa bàn
     }
 
     return true;
