@@ -1080,7 +1080,44 @@ limitations under the License.
 #include <esp_timer.h>
 
 #if ESP_NN
+#include <string.h>
 #include "edge-impulse-sdk/porting/espressif/ESP-NN/include/esp_nn.h"
+#include "edge-impulse-sdk/porting/espressif/ESP-NN/include/esp_nn_dualcore.h"
+
+namespace {
+struct AddS8DramCtx {
+  const int8_t *in1;
+  const int8_t *in2;
+  int8_t *out;
+  int32_t in1_off, in2_off;
+  int32_t in1_mult, in2_mult;
+  int32_t in1_shift, in2_shift;
+  int32_t left_shift;
+  int32_t out_off, out_mult, out_shift;
+  int32_t act_min, act_max;
+};
+
+static void add_s8_dram_worker(int worker_id, int32_t start, int32_t end, void *arg) {
+  const AddS8DramCtx *c = static_cast<const AddS8DramCtx *>(arg);
+  uint8_t *wbuf = esp_nn_get_worker_dram(worker_id);
+  constexpr int32_t kChunk = 8192; // 3 * 8192 = 24576 <= ESP_NN_WORKER_DRAM_SIZE (32768)
+  int8_t *b1 = reinterpret_cast<int8_t *>(wbuf);
+  int8_t *b2 = reinterpret_cast<int8_t *>(wbuf + kChunk);
+  int8_t *bo = reinterpret_cast<int8_t *>(wbuf + 2 * kChunk);
+  for (int32_t pos = start; pos < end; ) {
+    int32_t n = (end - pos > kChunk) ? kChunk : (end - pos);
+    memcpy(b1, c->in1 + pos, static_cast<size_t>(n));
+    memcpy(b2, c->in2 + pos, static_cast<size_t>(n));
+    esp_nn_add_elementwise_s8(
+        b1, b2, c->in1_off, c->in2_off,
+        c->in1_mult, c->in2_mult, c->in1_shift, c->in2_shift,
+        c->left_shift, bo, c->out_off, c->out_mult, c->out_shift,
+        c->act_min, c->act_max, n);
+    memcpy(c->out + pos, bo, static_cast<size_t>(n));
+    pos += n;
+  }
+}
+}  // namespace
 #endif
 
 long long add_total_time = 0;
@@ -1148,26 +1185,40 @@ TfLiteStatus EvalAddQuantized(TfLiteContext* context, TfLiteNode* node,
         const int8_t *input1_data = tflite::micro::GetTensorData<int8_t>(input1);
         const int8_t *input2_data = tflite::micro::GetTensorData<int8_t>(input2);
         int8_t *out_data = tflite::micro::GetTensorData<int8_t>(output);
+        const int32_t flat_size = MatchingElementsSize(
+            tflite::micro::GetTensorShape(input1),
+            tflite::micro::GetTensorShape(input2),
+            tflite::micro::GetTensorShape(output));
 
-        esp_nn_add_elementwise_s8(input1_data,
-                                  input2_data,
-                                  data->input1_offset,
-                                  data->input2_offset,
-                                  data->input1_multiplier,
-                                  data->input2_multiplier,
-                                  data->input1_shift,
-                                  data->input2_shift,
-                                  data->left_shift,
-                                  out_data,
-                                  data->output_offset,
-                                  data->output_multiplier,
-                                  data->output_shift,
-                                  data->output_activation_min,
-                                  data->output_activation_max,
-                                  MatchingElementsSize(tflite::micro::GetTensorShape(input1),
-                                                       tflite::micro::GetTensorShape(input2),
-                                                       tflite::micro::GetTensorShape(output))
-                                  );
+        if (esp_nn_dram_ready() && flat_size >= 4096) {
+          AddS8DramCtx add_ctx = {
+              input1_data, input2_data, out_data,
+              data->input1_offset, data->input2_offset,
+              data->input1_multiplier, data->input2_multiplier,
+              data->input1_shift, data->input2_shift,
+              data->left_shift,
+              data->output_offset, data->output_multiplier, data->output_shift,
+              data->output_activation_min, data->output_activation_max
+          };
+          esp_nn_run_parallel(add_s8_dram_worker, &add_ctx, flat_size, 8192);
+        } else {
+          esp_nn_add_elementwise_s8(input1_data,
+                                    input2_data,
+                                    data->input1_offset,
+                                    data->input2_offset,
+                                    data->input1_multiplier,
+                                    data->input2_multiplier,
+                                    data->input1_shift,
+                                    data->input2_shift,
+                                    data->left_shift,
+                                    out_data,
+                                    data->output_offset,
+                                    data->output_multiplier,
+                                    data->output_shift,
+                                    data->output_activation_min,
+                                    data->output_activation_max,
+                                    flat_size);
+        }
 #else
         reference_integer_ops::Add(
             op_params, tflite::micro::GetTensorShape(input1),

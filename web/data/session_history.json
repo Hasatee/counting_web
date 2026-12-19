@@ -1,5 +1,29 @@
 [
   {
+    "session_id": 7,
+    "start_time": "19:00:27",
+    "end_time": "19:44:12",
+    "total_screws": 51,
+    "total_nuts": 8,
+    "total_items": 59
+  },
+  {
+    "session_id": 6,
+    "start_time": "16:32:12",
+    "end_time": "19:00:27",
+    "total_screws": 13,
+    "total_nuts": 1,
+    "total_items": 14
+  },
+  {
+    "session_id": 5,
+    "start_time": "10:58:51",
+    "end_time": "16:32:12",
+    "total_screws": 277,
+    "total_nuts": 1,
+    "total_items": 278
+  },
+  {
     "session_id": 4,
     "start_time": "10:58:00",
     "end_time": "10:58:51",

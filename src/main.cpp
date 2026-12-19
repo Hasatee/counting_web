@@ -1,15 +1,16 @@
 // ============================================================================
-// CHƯƠNG TRÌNH ESP32-S3 CAMERA TINYML (FOMO 256x256 RGB FCN, AI < 0.5s)
-// - Model AI: Edge Impulse FOMO MobileNetV2 0.35 INT8 (FCN 256x256 -> lưới 32x32)
+// CHƯƠNG TRÌNH ESP32-S3 CAMERA TINYML (FOMO 256x256 RGB -> Lưới 64x64, AI < 0.5s)
+// - Model AI: Edge Impulse FOMO MobileNetV2 0.35 INT8 (256x256 -> lưới 64x64 FPN)
 // - Camera: OV2640 HVGA (480x320 RGB565 trong PSRAM) -> Center-Crop 320x320 sắc nét
 // - Tối ưu bộ nhớ & hiệu năng:
 //     + Persistent TFLite Micro Interpreter + ESP-NN S3 DRAM Scratchpad (2x32KB + 12KB)
-//     + Dual-Core Work-Stealing + Fused Inline 1x1 Conv2D PIE SIMD ASM (< 500ms/lần)
+//     + Dual-Core Work-Stealing (Direct Task Notify) + Fused 1x1 Conv2D PIE SIMD ASM
+//     + DRAM Dual-Core ADD + 2x Fast ResizeNearestNeighbor + Softmax LUT (< 500ms/lần)
 //     + DSP RGB565 -> Int8 RGB trực tiếp qua LUT + Triple-Buffer Zero-Copy TCP Stream
 // - Bất đồng bộ FreeRTOS (Tránh starvation Watchdog IDLE0, không ngắt luồng Web):
-//     + Core 1: AI Worker FOMO 256x256 (~450ms) phối hợp AI_Helper_C0 trên Core 0
+//     + Core 1: AI Worker FOMO 256x256 phối hợp AI_Helper_C0 trên Core 0
 //     + Core 0: Camera Capture + TCP JPEG Streamer (320x320) + WiFi + LCD 1602 I2C
-// - Mạng: Hỗ trợ WiFiMulti kết nối tự động Hotspot PC & Router Tang 1
+// - Mạng: Hỗ trợ WiFiMulti tự động kết nối & UDP Auto-Discovery có chữ ký SHA-256
 // - Cổng Server: 5001 (TCP Stream), 5002 (UDP Discovery), 5000 (Flask Web)
 // ============================================================================
 
@@ -44,15 +45,16 @@ static int32_t *g_nn_shared_mult_dram = NULL;
 static volatile int g_nn_dram_ready_flag = 0;
 static volatile int g_nn_dualcore_ready_flag = 0;
 
-static SemaphoreHandle_t xNnHelperStartSem = NULL;
-static SemaphoreHandle_t xNnHelperDoneSem = NULL;
+static TaskHandle_t g_nn_helper_task_handle = NULL;
+static TaskHandle_t g_nn_caller_task_handle = NULL;
 
 // 0 = IDLE, 1 = PENDING (Core 1 posted), 2 = RUNNING (Core 0 claimed)
 static volatile int32_t g_nn_helper_state = 0;
-// Cờ báo Core 0 đang nén/truyền JPEG -> Core 1 bỏ qua dispatch sang Core 0 ở lớp hiện tại để tránh stall 100ms
+// Cờ báo Core 0 đang nén JPEG -> Core 1 bỏ qua dispatch sang Core 0 ở lớp hiện tại để tránh stall
 static volatile bool g_core0_busy_streaming = false;
 static volatile bool g_tcp_wants_core0 = false;
 static volatile bool g_frame_waiting_for_tx = false;
+static volatile bool g_priority_tx_frame = false;
 
 static struct {
     esp_nn_parallel_worker_fn_t fn;
@@ -67,7 +69,7 @@ static void ai_helper_task(void *pvParameters)
     uint32_t last_yield_ms = millis();
     while (1)
     {
-        if (xSemaphoreTake(xNnHelperStartSem, portMAX_DELAY) == pdTRUE)
+        if (ulTaskNotifyTake(pdTRUE, portMAX_DELAY) > 0)
         {
             int32_t expected = 1;
             if (__atomic_compare_exchange_n(&g_nn_helper_state, &expected, 2, false,
@@ -77,6 +79,7 @@ static void ai_helper_task(void *pvParameters)
                 void *ctx = g_nn_job.ctx;
                 int32_t total = g_nn_job.total_units;
                 int32_t chunk = g_nn_job.chunk_size;
+                TaskHandle_t caller = g_nn_caller_task_handle;
 
                 while (1)
                 {
@@ -90,11 +93,14 @@ static void ai_helper_task(void *pvParameters)
                 }
 
                 __atomic_store_n(&g_nn_helper_state, 0, __ATOMIC_RELEASE);
-                xSemaphoreGive(xNnHelperDoneSem);
+                if (caller)
+                {
+                    xTaskNotifyGive(caller);
+                }
 
-                // Nhường Core 0 sạch sẽ giữa các lớp nếu TCP Stream sẵn sàng nén khung hình mới hoặc đến chu kỳ reset Watchdog IDLE0
+                // Nhường Core 0 sạch sẽ giữa các lớp nếu TCP Stream cần nén hoặc định kỳ 120ms reset Watchdog IDLE0
                 uint32_t now = millis();
-                if (g_tcp_wants_core0 || g_core0_busy_streaming || (now - last_yield_ms >= 60))
+                if (g_tcp_wants_core0 || g_core0_busy_streaming || (now - last_yield_ms >= 120))
                 {
                     last_yield_ms = now;
                     vTaskDelay(1);
@@ -134,16 +140,11 @@ extern "C" void esp_nn_dualcore_init(void)
         g_nn_shared_bias_dram && g_nn_shared_shift_dram && g_nn_shared_mult_dram)
     {
         g_nn_dram_ready_flag = 1;
-        xNnHelperStartSem = xSemaphoreCreateBinary();
-        xNnHelperDoneSem = xSemaphoreCreateBinary();
-        if (xNnHelperStartSem && xNnHelperDoneSem)
+        // Core 0 Priority 3 (ngang Camera, cao hơn TCP Stream Pri 2 -> không bị ngắt giữa chunk gây stall Core 1,
+        // dùng Direct Task Notification nhanh hơn ~45% so với binary semaphore)
+        if (xTaskCreatePinnedToCore(ai_helper_task, "AI_Helper_C0", 1024 * 6, NULL, 3, &g_nn_helper_task_handle, 0) == pdPASS)
         {
-            // Core 0 Priority 3 (ngang Camera, cao hơn TCP Stream Pri 2 -> không bao giờ bị ngắt giữa chunk gây stall Core 1,
-            // nhưng chủ động nhường giữa các lớp cho TCP Stream và IDLE0 khi có frame chờ truyền!)
-            if (xTaskCreatePinnedToCore(ai_helper_task, "AI_Helper_C0", 1024 * 6, NULL, 3, NULL, 0) == pdPASS)
-            {
-                g_nn_dualcore_ready_flag = 1;
-            }
+            g_nn_dualcore_ready_flag = 1;
         }
         Serial.printf("[ESP-NN S3] DRAM Scratchpad OK (2x32KB + 12KB) | Dual-Core: %s | Free DRAM: %u KB\n",
                       g_nn_dualcore_ready_flag ? "ON" : "OFF",
@@ -193,12 +194,13 @@ extern "C" void esp_nn_run_parallel(esp_nn_parallel_worker_fn_t fn, void *ctx, i
     if (chunk_size <= 0)
         chunk_size = 1;
 
-    if (!g_nn_dualcore_ready_flag || g_core0_busy_streaming || total_units <= chunk_size)
+    if (!g_nn_dualcore_ready_flag || !g_nn_helper_task_handle || g_core0_busy_streaming || total_units <= chunk_size)
     {
         fn(1, 0, total_units, ctx);
         return;
     }
 
+    g_nn_caller_task_handle = xTaskGetCurrentTaskHandle();
     g_nn_job.fn = fn;
     g_nn_job.ctx = ctx;
     g_nn_job.next_unit = 0;
@@ -206,7 +208,7 @@ extern "C" void esp_nn_run_parallel(esp_nn_parallel_worker_fn_t fn, void *ctx, i
     g_nn_job.chunk_size = chunk_size;
     __atomic_store_n(&g_nn_helper_state, 1, __ATOMIC_RELEASE);
 
-    xSemaphoreGive(xNnHelperStartSem);
+    xTaskNotifyGive(g_nn_helper_task_handle);
 
     while (1)
     {
@@ -224,7 +226,7 @@ extern "C" void esp_nn_run_parallel(esp_nn_parallel_worker_fn_t fn, void *ctx, i
                                      __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
     {
         // Core 0 da nhan job -> cho Core 0 ket thuc chunk hien tai de khong tranh chap arena
-        xSemaphoreTake(xNnHelperDoneSem, portMAX_DELAY);
+        ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
     }
 }
 
@@ -246,19 +248,32 @@ static void compute_sha256_hex(const char *input, char *output_hex)
     output_hex[64] = '\0';
 }
 
-static bool send_all(int sock, const void *buf, size_t len)
+static bool send_all(int sock, const void *buf, size_t total_len)
 {
     const uint8_t *p = (const uint8_t *)buf;
-    size_t remaining = len;
-    while (remaining > 0)
+    size_t sent = 0;
+    int retries = 0;
+    while (sent < total_len)
     {
-        int sent = send(sock, p, remaining, 0);
-        if (sent <= 0)
+        int ret = send(sock, (const char *)(p + sent), total_len - sent, 0);
+        if (ret > 0)
+        {
+            sent += (size_t)ret;
+            retries = 0;
+        }
+        else if (ret < 0)
+        {
+            if ((errno == EAGAIN || errno == EWOULDBLOCK) && ++retries <= 15)
+            {
+                vTaskDelay(pdMS_TO_TICKS(10));
+                continue;
+            }
+            return false;
+        }
+        else
         {
             return false;
         }
-        p += sent;
-        remaining -= sent;
     }
     return true;
 }
@@ -334,9 +349,9 @@ IPAddress discoverServerIP(uint32_t timeout_ms = 400)
     IPAddress gw = WiFi.gatewayIP();
     String ssid = WiFi.SSID();
 
-    // 1. Nếu đang kết nối Hotspot PC trực tiếp (subnet 192.168.137.x):
+    // 1. Nếu đang kết nối Windows Mobile Hotspot trực tiếp (subnet 192.168.137.x):
     // Gateway IP luôn là máy tính chủ quản
-    if (ssid == "HASATEE PC" || (localIP[0] == 192 && localIP[1] == 168 && localIP[2] == 137))
+    if (localIP[0] == 192 && localIP[1] == 168 && localIP[2] == 137)
     {
         IPAddress target = (gw != IPAddress(0, 0, 0, 0)) ? gw : IPAddress(192, 168, 137, 1);
         Serial.printf("[Dò tìm Server] Mạng Hotspot '%s' -> IP Server: %s\n", ssid.c_str(), target.toString().c_str());
@@ -505,9 +520,9 @@ struct TrackedObject
 };
 
 #define MAX_TRACKED 40
-// Bán kính theo dõi đối tượng trong không gian 320x320: 75 pixels
-#define DIST_THRESHOLD 75.0f
-#define DIST_THRESHOLD_SQ (DIST_THRESHOLD * DIST_THRESHOLD) // 5625.0f
+// Bán kính ghép vết trong không gian 320x320 (tối ưu cho FOMO 256x256 lưới 64x64 khi vít đặt song song liên tiếp)
+#define DIST_THRESHOLD 55.0f
+#define DIST_THRESHOLD_SQ (DIST_THRESHOLD * DIST_THRESHOLD) // 3025.0f
 #define MAX_DISAPPEARED 5
 
 TrackedObject tracked_screws[MAX_TRACKED];
@@ -518,7 +533,7 @@ TrackedObject tracked_nuts[MAX_TRACKED];
 int tracked_nuts_count = 0;
 int nuts_id_counter = 0;
 
-// Bộ đệm lưu vết các đối tượng vừa mất dấu (chống đếm trùng khi bị che khuất hoặc dịch chuyển)
+// Bộ đệm lưu vết các đối tượng vừa mất dấu (chống đếm trùng khi bị che khuất tạm thời tại đúng vị trí cũ)
 struct DormantTrack
 {
     int id;
@@ -528,8 +543,8 @@ struct DormantTrack
     uint32_t expire_ms;
 };
 #define MAX_DORMANT 40
-#define DORMANT_LIFETIME_MS 5000      // Giữ vết 5 giây khi vật thể bị che khuất tạm thời
-#define DORMANT_DIST_THRESHOLD 95.0f  // Bán kính nhận diện lại đối tượng cũ trong không gian 320x320
+#define DORMANT_LIFETIME_MS 2500      // Giữ vết 2.5 giây khi vật thể bị che khuất tạm thời
+#define DORMANT_DIST_THRESHOLD 36.0f  // Bán kính hẹp (36px/320px) để không nuốt vít mới đặt song song kế bên
 static DormantTrack dormant_tracks[MAX_DORMANT];
 static int dormant_count = 0;
 
@@ -547,7 +562,9 @@ static int shared_epoch = 0;
 static float shared_fps = 0.0f;
 
 int current_epoch = 0;
+static volatile int g_pending_reset_epoch = 0;
 volatile bool reset_requested = false;
+static volatile bool g_lcd_force_refresh = false;
 
 // Đo lường FPS thực tế của luồng Camera 320x320
 static float g_measured_fps = 0.0f;
@@ -568,6 +585,7 @@ static volatile bool g_has_new_detections = false;
 
 static SemaphoreHandle_t xAiMutex = NULL;
 static SemaphoreHandle_t xAiTriggerSem = NULL;
+static TaskHandle_t g_cam_task_handle = NULL;
 static volatile bool g_ai_worker_busy = false;
 
 // Buffer 320x320 RGB565 sạch truyền trực tiếp vào Edge Impulse FOMO DSP (~2-3ms, không qua float)
@@ -646,6 +664,43 @@ static void IRAM_ATTR resize320ToAI_RGB565(const uint8_t *src, uint8_t *dst)
 {
 #if (AI_INPUT_W == CAM_W) && (AI_INPUT_H == CAM_H)
     memcpy(dst, src, CAM_RGB565_SIZE);
+#elif (CAM_W == AI_INPUT_W * 2) && (CAM_H == AI_INPUT_H * 2)
+    // Đường tối ưu 2:1 (320x320 -> 160x160): lọc trung bình 2x2 số nguyên thuần (không nhân, < 2ms trong DRAM)
+    uint8_t row0[CAM_W * 2];
+    uint8_t row1[CAM_W * 2];
+    uint8_t out_row[AI_INPUT_W * 2];
+
+    for (int y = 0; y < AI_INPUT_H; y++)
+    {
+        const size_t sy = (size_t)(y * 2);
+        memcpy(row0, src + sy * CAM_W * 2, CAM_W * 2);
+        memcpy(row1, src + (sy + 1) * CAM_W * 2, CAM_W * 2);
+
+        const uint8_t *p0 = row0;
+        const uint8_t *p1 = row1;
+        uint8_t *op = out_row;
+
+        for (int x = 0; x < AI_INPUT_W; x++)
+        {
+            uint8_t a0 = p0[0], a1 = p0[1], b0 = p0[2], b1 = p0[3];
+            uint8_t c0 = p1[0], c1 = p1[1], d0 = p1[2], d1 = p1[3];
+            p0 += 4;
+            p1 += 4;
+
+            uint32_t r = ((uint32_t)(a0 >> 3) + (b0 >> 3) + (c0 >> 3) + (d0 >> 3) + 2U) >> 2;
+            uint32_t g = (((uint32_t)(a0 & 7) << 3) | (a1 >> 5))
+                       + (((uint32_t)(b0 & 7) << 3) | (b1 >> 5))
+                       + (((uint32_t)(c0 & 7) << 3) | (c1 >> 5))
+                       + (((uint32_t)(d0 & 7) << 3) | (d1 >> 5));
+            g = (g + 2U) >> 2;
+            uint32_t b = ((uint32_t)(a1 & 31) + (b1 & 31) + (c1 & 31) + (d1 & 31) + 2U) >> 2;
+
+            op[0] = (uint8_t)((r << 3) | (g >> 3));
+            op[1] = (uint8_t)(((g & 7) << 5) | b);
+            op += 2;
+        }
+        memcpy(dst + (size_t)y * AI_INPUT_W * 2, out_row, AI_INPUT_W * 2);
+    }
 #else
     static bool lut_init = false;
     static uint16_t x0_lut[AI_INPUT_W];
@@ -741,13 +796,8 @@ void doResetCounters()
         xSemaphoreGive(xAiMutex);
     }
 
-    if (lcd_ok)
-    {
-        lcd.setCursor(0, 0);
-        lcd.print("S:0   Tot:0     ");
-        lcd.setCursor(0, 1);
-        lcd.print("N:0   Tot:0     ");
-    }
+    // Không ghi trực tiếp bus I2C từ camera_stream_task để tránh xung đột với lcd_task
+    g_lcd_force_refresh = true;
 }
 
 // ----- KHỞI TẠO & CẬP NHẬT LCD 1602 (CORE 0) -----
@@ -762,7 +812,7 @@ void initLCD()
     if (Wire.endTransmission() == 0)
     {
         lcd = LiquidCrystal_I2C(0x27, 16, 2);
-        lcd.init();
+        lcd.begin(16, 2);
         lcd.backlight();
         lcd.clear();
         lcd_ok = true;
@@ -781,28 +831,39 @@ void initLCD()
 
 void updateLCDDisplay()
 {
-    static int last_cs = -1, last_cn = -1, last_ts = -1, last_tn = -1;
+    static bool lcd_initialized = false;
+    static int last_cs = -1, last_cn = -1;
+    static uint32_t last_ts = 0, last_tn = 0;
 
-    if (currentScrew == last_cs && currentNuts == last_cn &&
-        total_screw == last_ts && total_nuts == last_tn)
+    int cs_snap = currentScrew;
+    int cn_snap = currentNuts;
+    uint32_t ts_snap = total_screw;
+    uint32_t tn_snap = total_nuts;
+    bool force = g_lcd_force_refresh;
+
+    if (lcd_initialized && !force &&
+        cs_snap == last_cs && cn_snap == last_cn &&
+        ts_snap == last_ts && tn_snap == last_tn)
     {
         return; // Không có thay đổi thì không ghi bus I2C
     }
 
-    last_cs = currentScrew;
-    last_cn = currentNuts;
-    last_ts = total_screw;
-    last_tn = total_nuts;
+    g_lcd_force_refresh = false;
+    lcd_initialized = true;
+    last_cs = cs_snap;
+    last_cn = cn_snap;
+    last_ts = ts_snap;
+    last_tn = tn_snap;
 
     char line1[20];
     char line2[20];
 
     lcd.setCursor(0, 0);
-    snprintf(line1, sizeof(line1), "S:%-2d  Tot:%-5u ", currentScrew, (unsigned int)total_screw);
+    snprintf(line1, sizeof(line1), "S:%-2d  Tot:%-5u ", cs_snap, (unsigned int)ts_snap);
     lcd.print(line1);
 
     lcd.setCursor(0, 1);
-    snprintf(line2, sizeof(line2), "N:%-2d  Tot:%-5u ", currentNuts, (unsigned int)total_nuts);
+    snprintf(line2, sizeof(line2), "N:%-2d  Tot:%-5u ", cn_snap, (unsigned int)tn_snap);
     lcd.print(line2);
 }
 
@@ -824,8 +885,8 @@ void IRAM_ATTR drawRectangle(uint8_t *img_data, int img_width, int img_height,
                              int x, int y, int width, int height,
                              uint8_t r, uint8_t g, uint8_t b)
 {
-    // Đảm bảo khung hiển thị tối thiểu 20x20 px trên ảnh 320x320 để dễ quan sát FOMO cell 8x8
-    const int min_box = 20;
+    // Đảm bảo khung hiển thị tối thiểu 16x16 px (viền 2px) để tách rõ các con vít đặt song song liên tiếp trên 320x320
+    const int min_box = 16;
     if (width < min_box)
     {
         x -= (min_box - width) / 2;
@@ -842,7 +903,7 @@ void IRAM_ATTR drawRectangle(uint8_t *img_data, int img_width, int img_height,
     int x2 = min(img_width - 1, x + width);
     int y2 = min(img_height - 1, y + height);
 
-    int thickness = 3;
+    int thickness = 2;
     uint16_t color = ((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3);
     color = (color >> 8) | (color << 8); // Chuyển đổi Endian khớp camera
 
@@ -873,7 +934,153 @@ void IRAM_ATTR drawRectangle(uint8_t *img_data, int img_width, int img_height,
     }
 }
 
-// ----- THEO DÕI ĐỐI TƯỢNG (TRACKING) KHÔNG DÙNG SQRT -----
+// ----- THEO DÕI ĐỐI TƯỢNG (GLOBAL MIN-DISTANCE ASSIGNMENT CHO VÍT SONG SONG LIÊN TIẾP) -----
+
+static void updateClassTracks(const Detection *dets, int det_cnt, uint8_t obj_type,
+                              TrackedObject *tracks, int &tracks_count,
+                              int &id_counter, uint32_t &total_counter,
+                              uint32_t now_ms)
+{
+    bool det_matched[MAX_TRACKED] = {false};
+    for (int t = 0; t < tracks_count; t++)
+    {
+        tracks[t].matched = false;
+    }
+
+    // 1. Ghép cặp theo khoảng cách nhỏ nhất toàn cục (Global Min-Distance) để không đảo ID khi vít đặt song song sát nhau
+    while (true)
+    {
+        float best_dist_sq = DIST_THRESHOLD_SQ;
+        int best_d = -1;
+        int best_t = -1;
+
+        for (int d = 0; d < det_cnt; d++)
+        {
+            if (det_matched[d])
+                continue;
+            for (int t = 0; t < tracks_count; t++)
+            {
+                if (tracks[t].matched)
+                    continue;
+                float dx = dets[d].x - tracks[t].x;
+                float dy = dets[d].y - tracks[t].y;
+                float dist_sq = dx * dx + dy * dy;
+                if (dist_sq < best_dist_sq)
+                {
+                    best_dist_sq = dist_sq;
+                    best_d = d;
+                    best_t = t;
+                }
+            }
+        }
+
+        if (best_d == -1)
+            break;
+
+        det_matched[best_d] = true;
+        tracks[best_t].x = dets[best_d].x;
+        tracks[best_t].y = dets[best_d].y;
+        tracks[best_t].rx = dets[best_d].rx;
+        tracks[best_t].ry = dets[best_d].ry;
+        tracks[best_t].rw = dets[best_d].rw;
+        tracks[best_t].rh = dets[best_d].rh;
+        tracks[best_t].disappeared = 0;
+        tracks[best_t].matched = true;
+    }
+
+    // 2. Ghép các phát hiện chưa khớp vào vết ngủ đông gần nhất trong bán kính hẹp (DORMANT_DIST_THRESHOLD)
+    const float max_dormant_dist_sq = DORMANT_DIST_THRESHOLD * DORMANT_DIST_THRESHOLD;
+    while (true)
+    {
+        float best_dormant_sq = max_dormant_dist_sq;
+        int best_d = -1;
+        int best_m = -1;
+
+        for (int d = 0; d < det_cnt; d++)
+        {
+            if (det_matched[d])
+                continue;
+            for (int m = 0; m < dormant_count; m++)
+            {
+                if (dormant_tracks[m].type != obj_type)
+                    continue;
+                if ((int32_t)(dormant_tracks[m].expire_ms - now_ms) <= 0)
+                    continue;
+                float dx = dets[d].x - dormant_tracks[m].x;
+                float dy = dets[d].y - dormant_tracks[m].y;
+                float dsq = dx * dx + dy * dy;
+                if (dsq < best_dormant_sq)
+                {
+                    best_dormant_sq = dsq;
+                    best_d = d;
+                    best_m = m;
+                }
+            }
+        }
+
+        if (best_d == -1)
+            break;
+
+        det_matched[best_d] = true;
+        if (tracks_count < MAX_TRACKED)
+        {
+            tracks[tracks_count++] = {
+                .id = dormant_tracks[best_m].id,
+                .x = dets[best_d].x,
+                .y = dets[best_d].y,
+                .rx = dets[best_d].rx,
+                .ry = dets[best_d].ry,
+                .rw = dets[best_d].rw,
+                .rh = dets[best_d].rh,
+                .disappeared = 0,
+                .matched = true};
+        }
+        dormant_tracks[best_m] = dormant_tracks[--dormant_count];
+    }
+
+    // 3. Các phát hiện còn lại là đối tượng mới thực sự -> tạo track mới & cộng bộ đếm
+    for (int d = 0; d < det_cnt; d++)
+    {
+        if (det_matched[d])
+            continue;
+        if (tracks_count < MAX_TRACKED)
+        {
+            tracks[tracks_count++] = {
+                .id = ++id_counter,
+                .x = dets[d].x,
+                .y = dets[d].y,
+                .rx = dets[d].rx,
+                .ry = dets[d].ry,
+                .rw = dets[d].rw,
+                .rh = dets[d].rh,
+                .disappeared = 0,
+                .matched = true};
+            total_counter++;
+        }
+    }
+
+    // 4. Đưa các track mất dấu quá MAX_DISAPPEARED vào dormant_tracks
+    int new_count = 0;
+    for (int t = 0; t < tracks_count; t++)
+    {
+        if (!tracks[t].matched)
+            tracks[t].disappeared++;
+        if (tracks[t].disappeared <= MAX_DISAPPEARED)
+        {
+            tracks[new_count++] = tracks[t];
+        }
+        else if (dormant_count < MAX_DORMANT)
+        {
+            dormant_tracks[dormant_count++] = {
+                .id = tracks[t].id,
+                .x = tracks[t].x,
+                .y = tracks[t].y,
+                .type = obj_type,
+                .expire_ms = now_ms + DORMANT_LIFETIME_MS};
+        }
+    }
+    tracks_count = new_count;
+}
 
 void processTrackingDetections(const Detection *dets, int det_cnt)
 {
@@ -896,239 +1103,19 @@ void processTrackingDetections(const Detection *dets, int det_cnt)
 
     uint32_t now_ms = millis();
 
-    // Dọn dẹp vết lưu tạm quá hạn (>2.5s) trong dormant_tracks
+    // Dọn dẹp vết lưu tạm quá hạn (an toàn tràn số 32-bit millis())
     int active_dormant = 0;
     for (int m = 0; m < dormant_count; m++)
     {
-        if (now_ms < dormant_tracks[m].expire_ms)
+        if ((int32_t)(dormant_tracks[m].expire_ms - now_ms) > 0)
         {
             dormant_tracks[active_dormant++] = dormant_tracks[m];
         }
     }
     dormant_count = active_dormant;
 
-    // Tracking Screws
-    for (int i = 0; i < tracked_screws_count; i++)
-        tracked_screws[i].matched = false;
-
-    for (int d = 0; d < det_screws_cnt; d++)
-    {
-        float min_dist_sq = 999999.0f;
-        int best_match = -1;
-
-        for (int t = 0; t < tracked_screws_count; t++)
-        {
-            if (tracked_screws[t].matched)
-                continue;
-            float dx = det_screws[d].x - tracked_screws[t].x;
-            float dy = det_screws[d].y - tracked_screws[t].y;
-            float dist_sq = dx * dx + dy * dy;
-
-            if (dist_sq < DIST_THRESHOLD_SQ && dist_sq < min_dist_sq)
-            {
-                min_dist_sq = dist_sq;
-                best_match = t;
-            }
-        }
-
-        if (best_match != -1)
-        {
-            tracked_screws[best_match].x = det_screws[d].x;
-            tracked_screws[best_match].y = det_screws[d].y;
-            tracked_screws[best_match].rx = det_screws[d].rx;
-            tracked_screws[best_match].ry = det_screws[d].ry;
-            tracked_screws[best_match].rw = det_screws[d].rw;
-            tracked_screws[best_match].rh = det_screws[d].rh;
-            tracked_screws[best_match].disappeared = 0;
-            tracked_screws[best_match].matched = true;
-        }
-        else if (tracked_screws_count < MAX_TRACKED)
-        {
-            // Kiểm tra xem có trùng với vết vừa mất dấu gần đây (do bị che khuất) không
-            int matched_dormant = -1;
-            float min_dormant_sq = 999999.0f;
-            float max_dormant_dist_sq = (DORMANT_DIST_THRESHOLD * DORMANT_DIST_THRESHOLD);
-
-            for (int m = 0; m < dormant_count; m++)
-            {
-                if (dormant_tracks[m].type == 1 && now_ms < dormant_tracks[m].expire_ms)
-                {
-                    float dx = det_screws[d].x - dormant_tracks[m].x;
-                    float dy = det_screws[d].y - dormant_tracks[m].y;
-                    float dsq = dx * dx + dy * dy;
-                    if (dsq < max_dormant_dist_sq && dsq < min_dormant_sq)
-                    {
-                        min_dormant_sq = dsq;
-                        matched_dormant = m;
-                    }
-                }
-            }
-
-            if (matched_dormant != -1)
-            {
-                // Tái kích hoạt track cũ - KHÔNG tăng total_screw (chống đếm trùng sau khi hết che khuất)
-                tracked_screws[tracked_screws_count++] = {
-                    .id = dormant_tracks[matched_dormant].id,
-                    .x = det_screws[d].x,
-                    .y = det_screws[d].y,
-                    .rx = det_screws[d].rx,
-                    .ry = det_screws[d].ry,
-                    .rw = det_screws[d].rw,
-                    .rh = det_screws[d].rh,
-                    .disappeared = 0,
-                    .matched = true};
-                dormant_tracks[matched_dormant] = dormant_tracks[--dormant_count];
-            }
-            else
-            {
-                // Đối tượng mới thực sự xuất hiện lần đầu
-                tracked_screws[tracked_screws_count++] = {
-                    .id = ++screw_id_counter,
-                    .x = det_screws[d].x,
-                    .y = det_screws[d].y,
-                    .rx = det_screws[d].rx,
-                    .ry = det_screws[d].ry,
-                    .rw = det_screws[d].rw,
-                    .rh = det_screws[d].rh,
-                    .disappeared = 0,
-                    .matched = true};
-                total_screw++;
-            }
-        }
-    }
-
-    int new_screw_count = 0;
-    for (int t = 0; t < tracked_screws_count; t++)
-    {
-        if (!tracked_screws[t].matched)
-            tracked_screws[t].disappeared++;
-        if (tracked_screws[t].disappeared <= MAX_DISAPPEARED)
-        {
-            tracked_screws[new_screw_count++] = tracked_screws[t];
-        }
-        else if (dormant_count < MAX_DORMANT)
-        {
-            // Lưu vào danh sách vết tạm thời để hồi phục nếu xuất hiện lại
-            dormant_tracks[dormant_count++] = {
-                .id = tracked_screws[t].id,
-                .x = tracked_screws[t].x,
-                .y = tracked_screws[t].y,
-                .type = 1,
-                .expire_ms = now_ms + DORMANT_LIFETIME_MS};
-        }
-    }
-    tracked_screws_count = new_screw_count;
-
-    // Tracking Nuts
-    for (int i = 0; i < tracked_nuts_count; i++)
-        tracked_nuts[i].matched = false;
-
-    for (int d = 0; d < det_nuts_cnt; d++)
-    {
-        float min_dist_sq = 999999.0f;
-        int best_match = -1;
-
-        for (int t = 0; t < tracked_nuts_count; t++)
-        {
-            if (tracked_nuts[t].matched)
-                continue;
-            float dx = det_nuts[d].x - tracked_nuts[t].x;
-            float dy = det_nuts[d].y - tracked_nuts[t].y;
-            float dist_sq = dx * dx + dy * dy;
-
-            if (dist_sq < DIST_THRESHOLD_SQ && dist_sq < min_dist_sq)
-            {
-                min_dist_sq = dist_sq;
-                best_match = t;
-            }
-        }
-
-        if (best_match != -1)
-        {
-            tracked_nuts[best_match].x = det_nuts[d].x;
-            tracked_nuts[best_match].y = det_nuts[d].y;
-            tracked_nuts[best_match].rx = det_nuts[d].rx;
-            tracked_nuts[best_match].ry = det_nuts[d].ry;
-            tracked_nuts[best_match].rw = det_nuts[d].rw;
-            tracked_nuts[best_match].rh = det_nuts[d].rh;
-            tracked_nuts[best_match].disappeared = 0;
-            tracked_nuts[best_match].matched = true;
-        }
-        else if (tracked_nuts_count < MAX_TRACKED)
-        {
-            // Kiểm tra trùng vết tán (nuts) vừa mất dấu gần đây
-            int matched_dormant = -1;
-            float min_dormant_sq = 999999.0f;
-            float max_dormant_dist_sq = (DORMANT_DIST_THRESHOLD * DORMANT_DIST_THRESHOLD);
-
-            for (int m = 0; m < dormant_count; m++)
-            {
-                if (dormant_tracks[m].type == 2 && now_ms < dormant_tracks[m].expire_ms)
-                {
-                    float dx = det_nuts[d].x - dormant_tracks[m].x;
-                    float dy = det_nuts[d].y - dormant_tracks[m].y;
-                    float dsq = dx * dx + dy * dy;
-                    if (dsq < max_dormant_dist_sq && dsq < min_dormant_sq)
-                    {
-                        min_dormant_sq = dsq;
-                        matched_dormant = m;
-                    }
-                }
-            }
-
-            if (matched_dormant != -1)
-            {
-                // Tái kích hoạt track cũ - KHÔNG tăng total_nuts (chống đếm trùng)
-                tracked_nuts[tracked_nuts_count++] = {
-                    .id = dormant_tracks[matched_dormant].id,
-                    .x = det_nuts[d].x,
-                    .y = det_nuts[d].y,
-                    .rx = det_nuts[d].rx,
-                    .ry = det_nuts[d].ry,
-                    .rw = det_nuts[d].rw,
-                    .rh = det_nuts[d].rh,
-                    .disappeared = 0,
-                    .matched = true};
-                dormant_tracks[matched_dormant] = dormant_tracks[--dormant_count];
-            }
-            else
-            {
-                // Tán mới thực sự xuất hiện lần đầu
-                tracked_nuts[tracked_nuts_count++] = {
-                    .id = ++nuts_id_counter,
-                    .x = det_nuts[d].x,
-                    .y = det_nuts[d].y,
-                    .rx = det_nuts[d].rx,
-                    .ry = det_nuts[d].ry,
-                    .rw = det_nuts[d].rw,
-                    .rh = det_nuts[d].rh,
-                    .disappeared = 0,
-                    .matched = true};
-                total_nuts++;
-            }
-        }
-    }
-
-    int new_nuts_count = 0;
-    for (int t = 0; t < tracked_nuts_count; t++)
-    {
-        if (!tracked_nuts[t].matched)
-            tracked_nuts[t].disappeared++;
-        if (tracked_nuts[t].disappeared <= MAX_DISAPPEARED)
-        {
-            tracked_nuts[new_nuts_count++] = tracked_nuts[t];
-        }
-        else if (dormant_count < MAX_DORMANT)
-        {
-            dormant_tracks[dormant_count++] = {
-                .id = tracked_nuts[t].id,
-                .x = tracked_nuts[t].x,
-                .y = tracked_nuts[t].y,
-                .type = 2,
-                .expire_ms = now_ms + DORMANT_LIFETIME_MS};
-        }
-    }
-    tracked_nuts_count = new_nuts_count;
+    updateClassTracks(det_screws, det_screws_cnt, 1, tracked_screws, tracked_screws_count, screw_id_counter, total_screw, now_ms);
+    updateClassTracks(det_nuts, det_nuts_cnt, 2, tracked_nuts, tracked_nuts_count, nuts_id_counter, total_nuts, now_ms);
 }
 
 // ----- TRÍCH XUẤT ĐẶC TRƯNG FALLBACK TỪ g_fast_rgb565_input_buf (320x320 RGB) CHO FOMO -----
@@ -1221,7 +1208,7 @@ void ai_worker_task(void *pvParameters)
                     if (bb.value < CONFIDENCE_THRESHOLD)
                         continue;
 
-                    // Tọa độ trong không gian 320x320 (SCALE_AI_TO_CAM = 1.0f)
+                    // Quy đổi tọa độ từ không gian AI (256x256) sang khung hình hiển thị 320x320 (SCALE_AI_TO_CAM = 1.25f)
                     float cx = (bb.x + bb.width / 2.0f) * SCALE_AI_TO_CAM;
                     float cy = (bb.y + bb.height / 2.0f) * SCALE_AI_TO_CAM;
 
@@ -1259,12 +1246,49 @@ void ai_worker_task(void *pvParameters)
                               (int)res, (unsigned int)ESP.getFreePsram());
             }
 
-            // Nhường 1 tick cho IDLE1 reset Task Watchdog rồi mới mở cờ sẵn sàng nhận khung hình mới
+            // Nhường 1 tick cho IDLE1 reset Task Watchdog rồi mở cờ và đánh thức Camera Task ngay lập tức (< 1ms)
             vTaskDelay(1);
             __sync_synchronize();
             g_ai_worker_busy = false;
+            if (g_cam_task_handle)
+            {
+                xTaskNotifyGive(g_cam_task_handle);
+            }
         }
     }
+}
+
+// ----- PHÁT HIỆN THAY ĐỔI KHUNG HÌNH SIÊU NHẸ (32x32 LƯỚI, < 0.3ms) -----
+// Khi khung cảnh đứng yên, AI ở trạng thái sẵn sàng (idle) để ngay giây phút vật thể mới xuất hiện
+// sẽ suy luận TỨC THỜI (0ms chờ vòng AI cũ) -> giảm độ trễ phản hồi thực tế từ ~0.9s xuống ~0.45s!
+static uint8_t g_motion_ref[32 * 32];
+static uint8_t g_motion_cur[32 * 32];
+static bool g_motion_ref_valid = false;
+
+static int IRAM_ATTR computeSceneChangeScore(const uint8_t *rgb565_320)
+{
+    int changed = 0;
+    int idx = 0;
+    for (int gy = 0; gy < 32; gy++)
+    {
+        const uint8_t *row = rgb565_320 + (size_t)(gy * 10 + 4) * CAM_W * 2;
+        for (int gx = 0; gx < 32; gx++)
+        {
+            const uint8_t *p = row + (size_t)(gx * 10 + 4) * 2;
+            uint8_t b0 = p[0], b1 = p[1];
+            // Tổng kênh R(5) + G(5) + B(5) trong miền [0..93]
+            uint8_t lum = (uint8_t)((b0 >> 3) + (((b0 & 7) << 2) | (b1 >> 6)) + (b1 & 31));
+            g_motion_cur[idx] = lum;
+            if (g_motion_ref_valid)
+            {
+                int diff = (int)lum - (int)g_motion_ref[idx];
+                if (diff < 0) diff = -diff;
+                if (diff >= 6) changed++;
+            }
+            idx++;
+        }
+    }
+    return g_motion_ref_valid ? changed : 999;
 }
 
 // ----- TASK CAMERA & STREAM MASTER (Core 0, Priority 3 - 320x320 RGB565 MƯỢT MÀ) -----
@@ -1273,13 +1297,34 @@ void camera_stream_task(void *pvParameters)
 {
     uint32_t frame_counter = 0;
     uint32_t last_fps_time = millis();
+    uint32_t last_ai_trigger_ms = 0;
+    int settle_ai_runs = 2; // Chạy ít nhất 2 lượt sau khởi động hoặc sau chuyển động để chốt vật thể
 
     while (1)
     {
         if (reset_requested)
         {
-            reset_requested = false;
-            doResetCounters();
+            if (xSemaphoreTake(xFrameMutex, pdMS_TO_TICKS(10)) == pdTRUE)
+            {
+                reset_requested = false;
+                doResetCounters();
+                current_epoch = g_pending_reset_epoch;
+                shared_epoch = current_epoch;
+                shared_cs = 0;
+                shared_cn = 0;
+                shared_ts = 0;
+                shared_tn = 0;
+                g_priority_tx_frame = true;
+                xSemaphoreGive(xFrameMutex);
+            }
+            else
+            {
+                reset_requested = false;
+                doResetCounters();
+                current_epoch = g_pending_reset_epoch;
+            }
+            g_motion_ref_valid = false;
+            settle_ai_runs = 2;
         }
 
         camera_fb_t *live_fb = esp_camera_fb_get();
@@ -1298,16 +1343,38 @@ void camera_stream_task(void *pvParameters)
         // Trả buffer phần cứng camera ngay lập tức để tránh đầy hàng đợi DMA
         esp_camera_fb_return(live_fb);
 
-        // 2. Nếu AI Worker trên Core 1 đang rảnh, scale ảnh sạch 320x320 -> AI_INPUT_W x AI_INPUT_H cho AI
+        // 2. Kích hoạt AI thông minh: phản hồi TỨC THỜI (0ms chờ vòng cũ) khi có vật thể vào/ra khung hình,
+        //    vẫn duy trì lượt kiểm tra định kỳ mỗi 800ms khi khung cảnh đứng yên để không bao giờ bỏ sót.
         if (!g_ai_worker_busy && g_fast_rgb565_input_buf && g_rgb_write_buf)
         {
-            resize320ToAI_RGB565(g_rgb_write_buf, g_fast_rgb565_input_buf);
-            __sync_synchronize();
-            g_ai_worker_busy = true;
-            xSemaphoreGive(xAiTriggerSem);
+            uint32_t now_t = millis();
+            int diff_pts = computeSceneChangeScore(g_rgb_write_buf);
+            bool motion_detected = (diff_pts >= 4);
+            bool heartbeat_due = (last_ai_trigger_ms == 0) || (now_t - last_ai_trigger_ms >= 800);
+
+            if (motion_detected)
+            {
+                settle_ai_runs = 2;
+            }
+
+            if (motion_detected || settle_ai_runs > 0 || heartbeat_due)
+            {
+                if (!motion_detected && settle_ai_runs > 0)
+                {
+                    settle_ai_runs--;
+                }
+                memcpy(g_motion_ref, g_motion_cur, sizeof(g_motion_ref));
+                g_motion_ref_valid = true;
+                resize320ToAI_RGB565(g_rgb_write_buf, g_fast_rgb565_input_buf);
+                __sync_synchronize();
+                g_ai_worker_busy = true;
+                last_ai_trigger_ms = now_t;
+                xSemaphoreGive(xAiTriggerSem);
+            }
         }
 
         // 3. Cập nhật Tracker ngay khi AI có kết quả mới
+        bool ai_just_updated = false;
         if (g_has_new_detections)
         {
             Detection local_dets[MAX_DETECTIONS];
@@ -1324,15 +1391,16 @@ void camera_stream_task(void *pvParameters)
             if (local_cnt >= 0)
             {
                 processTrackingDetections(local_dets, local_cnt);
+                ai_just_updated = true;
             }
         }
 
-        // 4. Vẽ Bounding Box sắc nét trên khung hình 320x320 RGB565
+        // 4. Vẽ Bounding Box sắc nét trên khung hình 320x320 RGB565 (chỉ vẽ vật thể vừa xác nhận ở lần AI mới nhất -> không bị lưu ảnh bóng ma)
         if (g_rgb_write_buf)
         {
             for (int i = 0; i < tracked_screws_count; i++)
             {
-                if (tracked_screws[i].disappeared <= 1 && tracked_screws[i].rw > 0 && tracked_screws[i].rh > 0)
+                if (tracked_screws[i].disappeared == 0 && tracked_screws[i].rw > 0 && tracked_screws[i].rh > 0)
                 {
                     drawRectangle(g_rgb_write_buf, CAM_W, CAM_H,
                                   tracked_screws[i].rx, tracked_screws[i].ry,
@@ -1343,7 +1411,7 @@ void camera_stream_task(void *pvParameters)
 
             for (int i = 0; i < tracked_nuts_count; i++)
             {
-                if (tracked_nuts[i].disappeared <= 1 && tracked_nuts[i].rw > 0 && tracked_nuts[i].rh > 0)
+                if (tracked_nuts[i].disappeared == 0 && tracked_nuts[i].rw > 0 && tracked_nuts[i].rh > 0)
                 {
                     drawRectangle(g_rgb_write_buf, CAM_W, CAM_H,
                                   tracked_nuts[i].rx, tracked_nuts[i].ry,
@@ -1382,30 +1450,30 @@ void camera_stream_task(void *pvParameters)
             shared_ai_time = g_latest_ai_time_ms;
             shared_has_new_frame = true;
             g_frame_waiting_for_tx = true;
+            if (ai_just_updated)
+            {
+                g_priority_tx_frame = true;
+            }
 
             xSemaphoreGive(xFrameMutex);
             xSemaphoreGive(xFrameReadySem);
         }
 
-        // Điều tiết nhịp ~10 FPS để luồng Web 320x320 mượt mà, nhường băng thông PSRAM & Core 0 cho AI & IDLE0
+        // Khi AI đang chạy -> giãn nhịp camera 110ms nhường tối đa Core 0 & PSRAM cho Dual-Core AI;
+        // khi AI đang rảnh -> bắt khung nhanh 45ms (~20 FPS) để phát hiện chuyển động vật thể chỉ sau ~22ms!
         static uint32_t last_camera_tick = 0;
         uint32_t now_tick = millis();
+        uint32_t target_period = g_ai_worker_busy ? 110U : 45U;
+        uint32_t wait_ms = 5;
         if (last_camera_tick != 0)
         {
             uint32_t elapsed = now_tick - last_camera_tick;
-            if (elapsed < 95) // ~10.5 FPS ổn định
+            if (elapsed < target_period)
             {
-                vTaskDelay(pdMS_TO_TICKS(95 - elapsed));
-            }
-            else
-            {
-                vTaskDelay(pdMS_TO_TICKS(10));
+                wait_ms = target_period - elapsed;
             }
         }
-        else
-        {
-            vTaskDelay(pdMS_TO_TICKS(10));
-        }
+        ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(wait_ms));
         last_camera_tick = millis();
     }
 }
@@ -1413,35 +1481,6 @@ void camera_stream_task(void *pvParameters)
 // ----- TASK STREAMING CAO TỐC QUA TCP (Core 0, Priority 2) -----
 
 #define TCP_TX_BUF_SIZE (sizeof(StreamPacketHeader) + 65536)
-
-static bool send_all(int sock, const uint8_t *data, size_t total_len)
-{
-    size_t sent = 0;
-    int retries = 0;
-    while (sent < total_len)
-    {
-        int ret = send(sock, (const char *)(data + sent), total_len - sent, 0);
-        if (ret > 0)
-        {
-            sent += ret;
-            retries = 0;
-        }
-        else if (ret < 0)
-        {
-            if ((errno == EAGAIN || errno == EWOULDBLOCK) && ++retries <= 15)
-            {
-                vTaskDelay(pdMS_TO_TICKS(10));
-                continue;
-            }
-            return false;
-        }
-        else
-        {
-            return false;
-        }
-    }
-    return true;
-}
 
 void tcp_stream_task(void *pvParameters)
 {
@@ -1469,12 +1508,15 @@ void tcp_stream_task(void *pvParameters)
 
     static uint32_t tx_frames = 0;
     static uint32_t last_tx_fps_time = millis();
+    static uint32_t last_tx_done_ms = 0;
 
     while (1)
     {
-        if (g_frame_waiting_for_tx)
+        uint32_t min_tx_interval = g_ai_worker_busy ? 220U : 150U;
+        bool need_tx_now = g_priority_tx_frame || (millis() - last_tx_done_ms >= min_tx_interval);
+        if (g_frame_waiting_for_tx && need_tx_now)
             g_tcp_wants_core0 = true;
-        if (xSemaphoreTake(xFrameReadySem, pdMS_TO_TICKS(50)) == pdTRUE)
+        if (xSemaphoreTake(xFrameReadySem, pdMS_TO_TICKS(40)) == pdTRUE)
         {
             g_tcp_wants_core0 = false;
             if (WiFi.status() != WL_CONNECTED)
@@ -1501,10 +1543,17 @@ void tcp_stream_task(void *pvParameters)
             uint16_t ai_time = 0;
             bool got_frame = false;
 
-            // Hoán đổi con trỏ Zero-Copy (0 byte memcpy!)
+            // Hoán đổi con trỏ Zero-Copy (0 byte memcpy!) và đọc/xóa cờ ưu tiên nguyên tử dưới xFrameMutex
             if (xSemaphoreTake(xFrameMutex, pdMS_TO_TICKS(10)) == pdTRUE)
             {
-                if (shared_has_new_frame && g_rgb_ready_buf)
+                bool is_priority = g_priority_tx_frame;
+                uint32_t tx_interval = g_ai_worker_busy ? 220U : 150U;
+                if (!is_priority && (millis() - last_tx_done_ms < tx_interval))
+                {
+                    // Bỏ qua khung trung gian chưa có kết quả AI mới -> nhường 100% Core 0 cho AI_Helper_C0 dual-core!
+                    g_frame_waiting_for_tx = false;
+                }
+                else if (shared_has_new_frame && g_rgb_ready_buf)
                 {
                     uint8_t *tmp = g_rgb_encode_buf;
                     g_rgb_encode_buf = g_rgb_ready_buf;
@@ -1519,6 +1568,7 @@ void tcp_stream_task(void *pvParameters)
                     ai_time = shared_ai_time;
                     shared_has_new_frame = false;
                     g_frame_waiting_for_tx = false;
+                    g_priority_tx_frame = false;
                     got_frame = true;
                 }
                 xSemaphoreGive(xFrameMutex);
@@ -1621,8 +1671,17 @@ void tcp_stream_task(void *pvParameters)
                                             ch_buf[ch_pos++] = c;
                                         }
                                     }
+                                    else if (r == 0)
+                                    {
+                                        // Peer đóng kết nối ngay lập tức
+                                        break;
+                                    }
                                     else
                                     {
+                                        if (errno != EAGAIN && errno != EWOULDBLOCK)
+                                        {
+                                            break;
+                                        }
                                         vTaskDelay(pdMS_TO_TICKS(10));
                                     }
                                 }
@@ -1639,7 +1698,14 @@ void tcp_stream_task(void *pvParameters)
                                     char auth_msg[128];
                                     int auth_len = snprintf(auth_msg, sizeof(auth_msg), "AUTH:%s\n", resp_hash);
                                     size_t to_send = (auth_len > 0 && auth_len < (int)sizeof(auth_msg)) ? (size_t)auth_len : sizeof(auth_msg) - 1;
-                                    send_all(stream_sock, auth_msg, to_send);
+                                    if (!send_all(stream_sock, auth_msg, to_send))
+                                    {
+                                        Serial.println("[TCP Stream] Lỗi gửi phản hồi AUTH tới máy chủ! Đóng kết nối để thử lại...");
+                                        close(stream_sock);
+                                        stream_sock = -1;
+                                        connect_fail_count++;
+                                        continue;
+                                    }
                                 }
                                 else
                                 {
@@ -1685,12 +1751,16 @@ void tcp_stream_task(void *pvParameters)
             g_core0_busy_streaming = true;
             __sync_synchronize();
 
-            // Nén JPEG Màu tự nhiên 320x320 (RGB565) chất lượng 35 (sắc nét ~8-14KB, nén 1 lần duy nhất)
-            bool enc_ok = fast_fmt2jpg_into_buffer(g_rgb_encode_buf, CAM_RGB565_SIZE, CAM_W, CAM_H, PIXFORMAT_RGB565, 35, dest_jpg_ptr, max_jpg_space, &jpg_len);
+            // Nén JPEG Màu tự nhiên 320x320 (RGB565) chất lượng 30 (sắc nét ~3.5-8KB, nhanh hơn ~15%)
+            bool enc_ok = fast_fmt2jpg_into_buffer(g_rgb_encode_buf, CAM_RGB565_SIZE, CAM_W, CAM_H, PIXFORMAT_RGB565, 30, dest_jpg_ptr, max_jpg_space, &jpg_len);
             if (!enc_ok || jpg_len > 32000)
             {
                 enc_ok = fast_fmt2jpg_into_buffer(g_rgb_encode_buf, CAM_RGB565_SIZE, CAM_W, CAM_H, PIXFORMAT_RGB565, 20, dest_jpg_ptr, max_jpg_space, &jpg_len);
             }
+
+            // Giải phóng cờ bận Core 0 NGAY sau khi nén JPEG xong để AI_Helper_C0 tận dụng Core 0 trong lúc gửi TCP
+            g_core0_busy_streaming = false;
+            __sync_synchronize();
 
             if (enc_ok && jpg_len > 0)
             {
@@ -1733,9 +1803,7 @@ void tcp_stream_task(void *pvParameters)
                 }
             }
 
-            g_core0_busy_streaming = false;
-            __sync_synchronize();
-
+            last_tx_done_ms = millis();
             // Đọc lệnh Reset từ Server phi phong bế với bộ đệm tích lũy đầy đủ 4 bytes
             static uint8_t reset_rx_buf[4];
             static size_t reset_rx_len = 0;
@@ -1760,12 +1828,21 @@ void tcp_stream_task(void *pvParameters)
                             if ((cmd >> 16) == 0x55AA)
                             {
                                 int new_epoch = (int)(cmd & 0xFFFF);
-                                if (new_epoch != current_epoch)
+                                if (xSemaphoreTake(xFrameMutex, pdMS_TO_TICKS(10)) == pdTRUE)
                                 {
-                                    current_epoch = new_epoch;
-                                    shared_epoch = current_epoch;
+                                    if (new_epoch != current_epoch && new_epoch != g_pending_reset_epoch)
+                                    {
+                                        g_pending_reset_epoch = new_epoch;
+                                        reset_requested = true;
+                                        Serial.printf("[TCP Stream] Nhận lệnh Reset từ Server, epoch mới: %d\n", new_epoch);
+                                    }
+                                    xSemaphoreGive(xFrameMutex);
+                                }
+                                else if (new_epoch != current_epoch && new_epoch != g_pending_reset_epoch)
+                                {
+                                    g_pending_reset_epoch = new_epoch;
                                     reset_requested = true;
-                                    Serial.printf("[TCP Stream] Nhận lệnh Reset từ Server, epoch mới: %d\n", current_epoch);
+                                    Serial.printf("[TCP Stream] Nhận lệnh Reset từ Server, epoch mới: %d\n", new_epoch);
                                 }
                             }
                         }
@@ -1791,8 +1868,8 @@ void tcp_stream_task(void *pvParameters)
                     }
                 }
             }
-            // Luôn nhường Core 0 tối thiểu 65ms sau mỗi khung hình (~6-7 FPS mượt mà trên Web) để IDLE0 reset Watchdog & AI_Helper_C0 tăng tốc suy luận < 500ms!
-            vTaskDelay(pdMS_TO_TICKS(65));
+            // Nhường 5ms để IDLE0 reset Watchdog; chu kỳ nén tiếp theo được kiểm soát bằng last_tx_done_ms & g_priority_tx_frame
+            vTaskDelay(pdMS_TO_TICKS(5));
         }
         else
         {
@@ -1850,9 +1927,8 @@ bool initCamera()
     sensor_t *s = esp_camera_sensor_get();
     if (s != NULL)
     {
-        // Tinh chỉnh CLKRC (Bank 1, reg 0x11) clk_div=4 (8MHz) giúp OV2640 SVGA/HVGA đạt ~10 FPS
-        // mà không gây nghẽn DMA hay tranh chấp băng thông PSRAM với mô hình AI trên Core 1
-        s->set_reg(s, 0x111, 0x3F, 4);
+        // Tinh chỉnh CLKRC (Bank 1, reg 0x11) clk_div=3 giúp OV2640 HVGA đạt ~14 FPS mượt mà mà ít chiếm băng thông PSRAM
+        s->set_reg(s, 0x111, 0x3F, 3);
         s->set_brightness(s, 1);    // Tăng sáng (+1)
         s->set_contrast(s, 1);      // Tăng tương phản (+1) tách rõ các rãnh ren ốc
         s->set_saturation(s, 2);    // Tăng độ bão hòa màu sắc tươi sáng (+2)
@@ -1955,12 +2031,12 @@ void setup()
     Serial.begin(115200);
     delay(500);
 
-    // 1. Kiểm tra phần cứng PSRAM bắt buộc cho Edge Impulse FOMO 320x320 RGB Model + ESP-NN S3
+    // 1. Kiểm tra phần cứng PSRAM bắt buộc cho Edge Impulse FOMO 256x256 RGB (lưới 64x64) + ESP-NN S3
     if (!psramInit() || !psramFound())
     {
         Serial.println("\n=======================================================");
         Serial.println("[LỖI FATAL] Không tìm thấy PSRAM trên ESP32-S3!");
-        Serial.println("[LỖI FATAL] Mô hình FOMO 320x320 RGB + ESP-NN S3 yêu cầu ~3.1MB Tensor Arena + bộ đệm camera.");
+        Serial.println("[LỖI FATAL] Mô hình FOMO 256x256 RGB (lưới 64x64) + ESP-NN S3 yêu cầu Tensor Arena + bộ đệm camera trong PSRAM.");
         Serial.println("[LỖI FATAL] Vui lòng sử dụng ESP32-S3 phiên bản có 8MB Octal PSRAM (N8R8 / N16R8)!");
         Serial.println("=======================================================\n");
         while (1)
@@ -1972,22 +2048,22 @@ void setup()
     size_t total_psram = ESP.getPsramSize();
     size_t free_psram = ESP.getFreePsram();
     const size_t expected_arena = (size_t)EI_CLASSIFIER_TFLITE_LARGEST_ARENA_SIZE + (size_t)EI_TFLITE_ESP_NN_ARENA_EXTRA;
-    const size_t min_required_psram = expected_arena + (CAM_CAPTURE_W * CAM_CAPTURE_H * 2 * 2) + (CAM_RGB565_SIZE * 4) + 65536;
+    const size_t min_required_psram = expected_arena + (CAM_CAPTURE_W * CAM_CAPTURE_H * 2 * 2) + (CAM_RGB565_SIZE * 3) + AI_RGB565_SIZE + 65536;
     Serial.printf("[Hệ thống] Đã tìm thấy PSRAM: Tổng %u bytes (%.1f MB), Còn trống %u bytes (%.2f MB)\n",
                   (unsigned int)total_psram, total_psram / (1024.0f * 1024.0f),
                   (unsigned int)free_psram, free_psram / (1024.0f * 1024.0f));
 
     if (free_psram < min_required_psram)
     {
-        Serial.printf("[LỖI FATAL] PSRAM còn trống (%u bytes) nhỏ hơn mức yêu cầu tối thiểu (%u bytes) cho FOMO 320x320!\n",
-                      (unsigned int)free_psram, (unsigned int)min_required_psram);
+        Serial.printf("[LỖI FATAL] PSRAM còn trống (%u bytes) nhỏ hơn mức yêu cầu tối thiểu (%u bytes) cho FOMO %dx%d!\n",
+                      (unsigned int)free_psram, (unsigned int)min_required_psram, AI_INPUT_W, AI_INPUT_H);
         while (1)
         {
             delay(1000);
         }
     }
 
-    // 2. Cấp phát tĩnh Triple-Buffer 320x320 RGB565 (3 x 204,800 B) + AI Input Buffer (204,800 B) trong PSRAM
+    // 2. Cấp phát tĩnh Triple-Buffer 320x320 RGB565 (3 x 204,800 B) + AI Input Buffer (256x256 = 131,072 B) trong PSRAM
     // Toàn bộ bộ đệm lớn được cấp phát 1 lần duy nhất lúc khởi động -> không bao giờ phân mảnh/tràn RAM
     g_rgb_write_buf = (uint8_t *)ps_malloc(CAM_RGB565_SIZE);
     g_rgb_ready_buf = (uint8_t *)ps_malloc(CAM_RGB565_SIZE);
@@ -1996,11 +2072,12 @@ void setup()
 
     if (!g_rgb_write_buf || !g_rgb_ready_buf || !g_rgb_encode_buf || !g_fast_rgb565_input_buf)
     {
-        Serial.println("[Hệ thống] LỖI FATAL: Không thể cấp phát bộ đệm 320x320 RGB565 trong PSRAM!");
+        Serial.println("[Hệ thống] LỖI FATAL: Không thể cấp phát bộ đệm RGB565 trong PSRAM!");
         while (1) delay(1000);
     }
-    Serial.printf("[Hệ thống] Đã cấp phát 4 bộ đệm 320x320 RGB565 trong PSRAM (%.0f KB) | Còn trống PSRAM: %.2f MB\n",
-                  (4.0f * CAM_RGB565_SIZE) / 1024.0f,
+    Serial.printf("[Hệ thống] Đã cấp phát 3 bộ đệm %dx%d + 1 bộ đệm AI %dx%d trong PSRAM (%.0f KB) | Còn trống PSRAM: %.2f MB\n",
+                  CAM_W, CAM_H, AI_INPUT_W, AI_INPUT_H,
+                  (3.0f * CAM_RGB565_SIZE + AI_RGB565_SIZE) / 1024.0f,
                   ESP.getFreePsram() / (1024.0f * 1024.0f));
 
     initLCD();
@@ -2051,7 +2128,7 @@ void setup()
         1024 * 8,
         NULL,
         3,
-        NULL,
+        &g_cam_task_handle,
         0);
 
     // 3. Core 0 - TCP Stream Task: Nén JPEG 320x320 và truyền mạng socket TCP (Ưu tiên: 2, Stack 12KB an toàn)

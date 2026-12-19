@@ -16,6 +16,9 @@ sys.path.insert(0, str(PROJECT_ROOT))
 
 import server
 
+# Ngăn atexit._graceful_exit() ghi đè tệp server_state.json thật sau khi kết thúc bộ test
+server.SAVE_STATE_ON_EXIT = False
+
 
 class TestServerEndpoints(unittest.TestCase):
     def setUp(self):
@@ -43,7 +46,7 @@ class TestServerEndpoints(unittest.TestCase):
         self.orig_tcp_ready = server.tcp_server_ready
         server.tcp_server_ready = True
 
-        # Sao lưu trạng thái RAM
+        # Sao lưu trạng thái RAM đầy đủ (bao gồm token tự sinh & thời gian phiên)
         with server.data_lock:
             self.orig_session_history = list(server.session_history)
             self.orig_realtime_events = list(server.realtime_events)
@@ -51,6 +54,11 @@ class TestServerEndpoints(unittest.TestCase):
             self.orig_session_counter = server.session_id_counter
             self.orig_event_counter = server.event_id_counter
             self.orig_epoch = server.server_epoch
+            self.orig_session_start_dt = server.session_start_dt
+            self.orig_auto_tcp_token = server.auto_generated_tcp_token
+            self.orig_auto_web_token = server.auto_generated_web_token
+            self.orig_esp32_connected = server.esp32_connected
+            self.orig_esp32_client_ip = server.esp32_client_ip
 
             server.realtime_events.clear()
             server.session_history.clear()
@@ -58,6 +66,10 @@ class TestServerEndpoints(unittest.TestCase):
             server.event_id_counter = 0
             server.session_id_counter = 0
             server.server_epoch = 0
+            server.auto_generated_tcp_token = ""
+            server.auto_generated_web_token = ""
+            server.esp32_connected = False
+            server.esp32_client_ip = ""
 
     def tearDown(self):
         server.SERVER_AUTH_TOKEN = self.orig_auth_token
@@ -96,6 +108,11 @@ class TestServerEndpoints(unittest.TestCase):
             server.session_id_counter = self.orig_session_counter
             server.event_id_counter = self.orig_event_counter
             server.server_epoch = self.orig_epoch
+            server.session_start_dt = self.orig_session_start_dt
+            server.auto_generated_tcp_token = self.orig_auto_tcp_token
+            server.auto_generated_web_token = self.orig_auto_web_token
+            server.esp32_connected = self.orig_esp32_connected
+            server.esp32_client_ip = self.orig_esp32_client_ip
 
     def test_health_endpoint(self):
         resp = self.client.get("/health")
@@ -158,15 +175,18 @@ class TestServerEndpoints(unittest.TestCase):
         self.assertEqual(state["server_epoch"], 1)
 
     def test_clear_history(self):
-        # Create an event and a session
+        # Create an event (trước khi gán current_data["ts"]=5 để delta_s > 0 thật sự) and a session
         with server.frame_cond:
+            recorded = server.check_and_record_event(5, 0)
+            self.assertTrue(recorded)
             server.current_data["ts"] = 5
-            server.check_and_record_event(5, 0)
         self.client.get("/reset")
 
-        # Verify not empty
+        # Verify both realtime events & session history are non-empty and persisted
         status_data = self.client.get("/status").get_json()
-        self.assertTrue(len(status_data["session_history"]) > 0)
+        self.assertEqual(len(status_data["realtime_events"]), 1)
+        self.assertEqual(len(status_data["session_history"]), 1)
+        self.assertTrue(self.temp_events_file.exists())
 
         # Clear
         resp = self.client.post("/clear_history")
@@ -177,6 +197,7 @@ class TestServerEndpoints(unittest.TestCase):
         self.assertEqual(len(status_data["realtime_events"]), 0)
         self.assertEqual(status_data["latest_session_id"], 0)
         self.assertEqual(status_data["latest_event_id"], 0)
+        self.assertFalse(self.temp_events_file.exists())
 
     def test_csv_export(self):
         with server.frame_cond:
@@ -303,17 +324,28 @@ class TestServerEndpoints(unittest.TestCase):
             dummy_conn.close()
 
     def test_tcp_rejects_legacy_v2_magic(self):
-        """Kết nối với magic v2 cũ (0xAA55AA55) bị từ chối rõ ràng."""
+        """Sau khi vượt qua bắt tay AUTH, kết nối với magic v2 cũ (0xAA55AA55) bị từ chối ở bước kiểm tra header."""
         srv_sock, client_sock = socket.socketpair()
         try:
-            # Gửi header 28 bytes nhưng magic cũ 0xAA55AA55
             legacy_hdr = struct.pack("<I6H3I", server.MAGIC_V2, 1, 0, 0, 200, 40, 2, 0, 0, 100)
-            client_sock.sendall(legacy_hdr + b"X" * 100)
 
+            def client_run():
+                ch = client_sock.recv(128).decode("utf-8")
+                self.assertTrue(ch.startswith("CHALLENGE:"))
+                nonce = ch.strip().split(":")[1]
+                h = hashlib.sha256(f"{nonce}:{server.TCP_STREAM_TOKEN}".encode("utf-8")).hexdigest()
+                client_sock.sendall(f"AUTH:{h}\n".encode("utf-8") + legacy_hdr + b"X" * 100)
+                client_sock.shutdown(socket.SHUT_WR)
+
+            t = threading.Thread(target=client_run)
+            t.start()
             server.stream_client_handler(srv_sock, ("192.168.1.101", 55555))
-            # Kết nối phải bị đóng và không được gán thành active_stream_conn
+            t.join()
+
+            # Kết nối phải bị đóng ở bước kiểm tra magic v2 và không chiếm active_stream_conn
             with server.active_stream_lock:
                 self.assertNotEqual(server.active_stream_conn, srv_sock)
+            self.assertEqual(server.current_data["ts"], 0)
         finally:
             client_sock.close()
 
@@ -678,15 +710,27 @@ class TestServerEndpoints(unittest.TestCase):
         self.assertEqual(state["last_active_counts"]["tn"], 5)
 
     def test_lan_rejects_default_psk_unless_explicitly_allowed(self):
-        """Khi mở TCP ra LAN (0.0.0.0), nếu không cấu hình token riêng và không cho phép rủi ro, server không dùng khóa mặc định công khai."""
-        token = server.DEFAULT_TCP_STREAM_TOKEN
-        is_on_lan = True
-        allow_insecure = False
-        if is_on_lan and token == server.DEFAULT_TCP_STREAM_TOKEN and not allow_insecure:
-            secure_token = secrets.token_hex(16)
-        else:
-            secure_token = token
-        self.assertNotEqual(secure_token, server.DEFAULT_TCP_STREAM_TOKEN)
+        """Kiểm tra trực tiếp khởi chạy server.py ở chế độ TCP_BIND_HOST=0.0.0.0 tự sinh khóa riêng, không dùng PSK công khai."""
+        import subprocess
+        env = os.environ.copy()
+        env["SERVER_BIND_HOST"] = "127.0.0.1"
+        env["TCP_BIND_HOST"] = "0.0.0.0"
+        env["ALLOW_INSECURE_DEFAULT_PSK"] = "0"
+        env["SERVER_STATE_FILE"] = str(self.temp_state_file)
+        env.pop("TCP_STREAM_TOKEN", None)
+        code = (
+            "import server; server.SAVE_STATE_ON_EXIT=False; "
+            "print(server.TCP_STREAM_TOKEN)"
+        )
+        out = subprocess.check_output(
+            [sys.executable, "-c", code],
+            cwd=str(PROJECT_ROOT),
+            env=env,
+            text=True,
+        ).strip().splitlines()
+        resolved_token = out[-1].strip()
+        self.assertTrue(len(resolved_token) >= 16)
+        self.assertNotEqual(resolved_token, server.DEFAULT_TCP_STREAM_TOKEN)
 
     def test_auto_generated_tcp_token_persists_across_restart(self):
         """Khóa TCP tự sinh trên mạng LAN được lưu vào server_state.json và tái sử dụng khi restart."""
@@ -853,20 +897,73 @@ class TestServerEndpoints(unittest.TestCase):
                 server.frame_generation = orig_gen
 
     def test_cors_allows_cloudflare_project_origin_only(self):
-        """Chỉ cho phép CORS từ tên miền Cloudflare của dự án (chặn origin lạ)."""
-        allowed = "https://mo-hinh-dem-va-phan-loai.pages.dev"
-        resp = self.client.get("/status", headers={"Origin": allowed})
-        self.assertEqual(resp.status_code, 200)
-        self.assertEqual(resp.headers.get("Access-Control-Allow-Origin"), allowed)
+        """Chỉ cho phép CORS từ tên miền Cloudflare chính chủ của dự án (chặn worker giả mạo và origin lạ)."""
+        for allowed in (
+            "https://mo-hinh-dem-va-phan-loai.pages.dev",
+            "https://mo-hinh-dem-va-phan-loai.xuongsuper2004.workers.dev",
+        ):
+            resp = self.client.get("/status", headers={"Origin": allowed})
+            self.assertEqual(resp.status_code, 200)
+            self.assertEqual(resp.headers.get("Access-Control-Allow-Origin"), allowed)
 
-        preflight = self.client.options("/reset", headers={"Origin": allowed})
-        self.assertEqual(preflight.status_code, 204)
-        self.assertEqual(preflight.headers.get("Access-Control-Allow-Origin"), allowed)
+            preflight = self.client.options("/reset", headers={"Origin": allowed})
+            self.assertEqual(preflight.status_code, 204)
+            self.assertEqual(preflight.headers.get("Access-Control-Allow-Origin"), allowed)
 
-        evil = "https://evil-site.example.com"
-        resp_evil = self.client.get("/status", headers={"Origin": evil})
-        self.assertEqual(resp_evil.status_code, 200)
-        self.assertIsNone(resp_evil.headers.get("Access-Control-Allow-Origin"))
+        for blocked in (
+            "https://evil-site.example.com",
+            "https://mo-hinh-dem-va-phan-loai.attacker.workers.dev",
+        ):
+            resp_evil = self.client.get("/status", headers={"Origin": blocked})
+            self.assertEqual(resp_evil.status_code, 200)
+            self.assertIsNone(resp_evil.headers.get("Access-Control-Allow-Origin"))
+
+    def test_cross_site_get_reset_blocked_for_csrf(self):
+        """Chặn GET /reset từ nguồn cross-site (CSRF qua thẻ img), nhưng vẫn cho phép POST /reset."""
+        resp_csrf = self.client.get("/reset", headers={"Sec-Fetch-Site": "cross-site"})
+        self.assertEqual(resp_csrf.status_code, 403)
+
+        resp_post = self.client.post("/reset", headers={"Sec-Fetch-Site": "cross-site"})
+        self.assertEqual(resp_post.status_code, 200)
+
+    def test_upload_rejects_oversized_or_empty_payload(self):
+        """Chặn payload rỗng hoặc vượt ngưỡng 500 KB ở endpoint /upload."""
+        self.assertEqual(self.client.post("/upload", data=b"").status_code, 400)
+        self.assertEqual(self.client.post("/upload", data=b"A" * 500001).status_code, 400)
+
+    def test_esp32_hardware_reboot_archives_previous_session(self):
+        """Khi ESP32 reset cứng về epoch=0, ts=0, tn=0 trong khi server có số đếm chưa lưu, server lưu phiên cũ vào session_history."""
+        server.server_epoch = 4
+        server.current_data = {"cs": 0, "cn": 0, "ts": 33, "tn": 12, "fps": 10.0, "ai_time_ms": 400, "epoch": 4}
+        srv_sock, client_sock = socket.socketpair()
+        try:
+            hdr = struct.pack("<I6H3I", server.MAGIC_V3, 0, 0, 0, 150, 400, server.PROTOCOL_VERSION, 0, 0, 10)
+            received_ack = []
+
+            def client_run():
+                ch = client_sock.recv(128).decode("utf-8")
+                nonce = ch.strip().split(":")[1]
+                h = hashlib.sha256(f"{nonce}:{server.TCP_STREAM_TOKEN}".encode("utf-8")).hexdigest()
+                client_sock.sendall(f"AUTH:{h}\n".encode("utf-8") + hdr + b"0123456789")
+                ack = client_sock.recv(4)
+                if len(ack) == 4:
+                    received_ack.append(struct.unpack("<I", ack)[0])
+                client_sock.shutdown(socket.SHUT_WR)
+
+            t = threading.Thread(target=client_run)
+            t.start()
+            server.stream_client_handler(srv_sock, ("192.168.1.120", 61020))
+            t.join()
+
+            self.assertEqual(len(received_ack), 1)
+            self.assertEqual(received_ack[0], (0x55AA << 16) | 4)
+            self.assertEqual(len(server.session_history), 1)
+            self.assertEqual(server.session_history[0]["total_screws"], 33)
+            self.assertEqual(server.session_history[0]["total_nuts"], 12)
+            self.assertEqual(server.current_data["ts"], 0)
+            self.assertEqual(server.current_data["tn"], 0)
+        finally:
+            client_sock.close()
 
 
 if __name__ == "__main__":

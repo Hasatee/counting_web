@@ -1,16 +1,16 @@
 {
   "project": "Hệ Thống Phân Loại & Đếm Đối Tượng AI (ESP32-S3 FOMO)",
-  "model": "Edge Impulse FOMO MobileNetV2 0.35 INT8 (256x256 FCN -> lưới 32x32)",
+  "model": "Edge Impulse FOMO MobileNetV2 0.35 INT8 (256x256 -> lưới 64x64)",
   "camera_resolution": "320x320",
   "ai_latency_target_ms": 500,
-  "updated_at": "2026-12-10 14:04:23",
+  "updated_at": "2026-12-19 22:57:41",
   "active_counts": {
-    "ts": 437,
-    "tn": 0
+    "ts": 250,
+    "tn": 9
   },
-  "sessions_count": 4,
-  "events_count": 916,
-  "history_total_screws": 302,
-  "history_total_nuts": 12,
-  "history_total_items": 314
+  "sessions_count": 7,
+  "events_count": 1667,
+  "history_total_screws": 643,
+  "history_total_nuts": 22,
+  "history_total_items": 665
 }

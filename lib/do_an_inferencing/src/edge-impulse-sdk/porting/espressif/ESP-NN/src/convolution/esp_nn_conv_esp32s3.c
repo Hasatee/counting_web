@@ -114,7 +114,7 @@ static int can_use_dram_1x1(uint16_t input_wd, uint16_t input_ht,
     if (out_ch > ESP_NN_MAX_CHANNELS_DRAM) return 0;
 
     int32_t total_px = (int32_t)input_wd * (int32_t)input_ht;
-    uint16_t chunk_px = (total_px >= 2048) ? 128 : 64;
+    uint16_t chunk_px = (total_px >= 4096) ? 128 : ((total_px >= 1024) ? 64 : 32);
     while (chunk_px >= 16) {
         size_t in_b  = ((size_t)chunk_px * in_ch + 15) & ~(size_t)15;
         size_t out_b = ((size_t)chunk_px * out_ch + 15) & ~(size_t)15;
@@ -238,7 +238,6 @@ static void conv3x3_im2col_worker(int worker_id, int32_t start_y, int32_t end_y,
     const size_t tail_zero_b = (size_t)c->padded_ch - (size_t)9 * c->in_ch;
 
     for (int32_t oy = start_y; oy < end_y; oy++) {
-        // Fill 3 padded input rows in internal DRAM, reusing overlapping rows from previous oy to cut PSRAM reads
         int r_start = 0;
         if (oy > start_y) {
             if (c->stride_ht == 1) {
@@ -262,7 +261,6 @@ static void conv3x3_im2col_worker(int worker_id, int32_t start_y, int32_t end_y,
             }
         }
 
-        // Fast inline im2col pack for the entire row into DRAM (zero memcpy call overhead!)
         const int8_t *r0 = in3_dram;
         const int8_t *r1 = in3_dram + row_bytes;
         const int8_t *r2 = in3_dram + 2 * row_bytes;
@@ -299,7 +297,6 @@ static void conv3x3_im2col_worker(int worker_id, int32_t start_y, int32_t end_y,
             }
         }
 
-        // Run ESP-NN PIE SIMD 1x1 mult8 kernel 100% in internal DRAM
         esp_nn_conv_s8_mult8_1x1_esp32s3(
             im2col_dram, c->out_wd, 1, c->padded_ch, c->input_offset,
             c->filter_dram, c->bias_dram, out_dram, c->out_wd, 1, c->out_ch, c->out_offset,

@@ -179,6 +179,27 @@
             font-size: 15px;
             margin-bottom: 8px;
         }
+        .camera-status {
+            margin-top: 8px;
+            font-size: 12px;
+            color: var(--text-secondary);
+            display: flex;
+            align-items: center;
+            gap: 10px;
+            flex-wrap: wrap;
+            justify-content: center;
+        }
+        .btn-xs {
+            border: 1px solid var(--border-subtle);
+            background: var(--bg-card);
+            color: var(--text-secondary);
+            border-radius: 999px;
+            padding: 3px 10px;
+            font-size: 11px;
+            font-weight: 600;
+            cursor: pointer;
+        }
+        .btn-xs:hover { color: var(--text-primary); border-color: var(--accent-blue); }
         .stats-grid {
             display: grid;
             grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
@@ -285,7 +306,7 @@
     <main class="container">
         <header>
             <h1>Hệ Thống Phân Loại &amp; Đếm Đối Tượng AI</h1>
-            <p class="subtitle">ESP32-S3 Edge AI · FOMO MobileNetV2 0.35 INT8 (256×256 FCN · &lt; 0.5s) · Camera 320×320</p>
+            <p class="subtitle">ESP32-S3 Edge AI · FOMO MobileNetV2 0.35 INT8 (256×256 → lưới 64×64 · &lt; 0.5s) · Camera 320×320</p>
             <div>
                 <span id="conn_status" class="conn-bar conn-archive">
                     ☁️ Chế độ dữ liệu đồng bộ GitHub / Cloudflare
@@ -301,7 +322,7 @@
         </header>
 
         <section class="tunnel-panel" aria-label="Kết nối Cloudflare Tunnel">
-            <label for="backend_url">🔗 Liên kết trực tiếp Camera ESP32-S3 (dán URL Cloudflare Tunnel từ <code>run_cloudflare_tunnel.bat</code>, bỏ trống để xem dữ liệu GitHub):</label>
+            <label for="backend_url">🔗 Liên kết trực tiếp Camera ESP32-S3 (tự động nhận khi chạy <code>run_cloudflare_tunnel.bat</code>, hoặc dán URL Tunnel thủ công):</label>
             <div class="tunnel-row">
                 <input id="backend_url" type="url" placeholder="https://xxxx.trycloudflare.com hoặc https://cam.tenmien.com" autocomplete="off">
                 <input id="auth_token" type="password" placeholder="X-Auth-Token (nếu bật bảo mật)" style="flex:0 1 200px" autocomplete="off">
@@ -314,21 +335,25 @@
             <div class="camera-box" id="camera_box">
                 <div class="camera-placeholder" id="cam_placeholder">
                     <strong>AI CAMERA STREAM (320×320)</strong>
-                    Đang hiển thị dữ liệu đếm đồng bộ từ GitHub.<br>
-                    Chạy <code>run_cloudflare_tunnel.bat</code> trên máy tính kết nối ESP32-S3 rồi dán URL Tunnel ở trên để xem camera thời gian thực.
+                    Đang hiển thị dữ liệu đếm đồng bộ từ GitHub / Cloudflare.<br>
+                    Chạy <code>run_cloudflare_tunnel.bat</code> trên máy tính đang kết nối ESP32-S3 để tự động phát camera trực tiếp lên trang này.
                 </div>
                 <img id="cam_img" alt="Luồng camera ESP32-S3 thời gian thực" width="320" height="320" style="display:none">
+            </div>
+            <div class="camera-status" id="cam_stream_bar" style="display:none">
+                <span id="cam_stream_info">Đang tải khung hình trực tiếp...</span>
+                <button class="btn-xs" type="button" id="btn_toggle_stream">Đổi sang MJPEG gốc</button>
             </div>
         </section>
 
         <section class="stats-grid" aria-label="Thống kê số lượng đếm">
             <div class="stat-card">
                 <div class="stat-value color-s" id="cs_val">0</div>
-                <div class="stat-label">Screws hiện tại</div>
+                <div class="stat-label" id="cs_label">Screws hiện tại</div>
             </div>
             <div class="stat-card">
                 <div class="stat-value color-n" id="cn_val">0</div>
-                <div class="stat-label">Nuts hiện tại</div>
+                <div class="stat-label" id="cn_label">Nuts hiện tại</div>
             </div>
             <div class="stat-card total">
                 <div class="stat-value color-t" id="ts_val">0</div>
@@ -406,15 +431,45 @@
         let liveBackend = "";
         let liveToken = "";
         let pollTimer = null;
+        let pollSessionId = 0;
+        let isPolling = false;
+        let lastRenderedEventId = -1;
+        let lastRenderedSessionId = -1;
         let currentEvents = [];
         let currentSessions = [];
+
+        let streamMode = "idle"; // "idle" | "mjpeg" | "snapshot"
+        let streamLoaded = false;
+        let mjpegErrorCount = 0;
+        let mjpegRetryTimer = null;
+        let mjpegWatchdogTimer = null;
+        let snapshotTimers = [];
+        let activeObjectUrl = "";
+        let pendingObjectUrls = new Set();
+        let snapshotSeq = 0;
+        let latestDisplayedSeq = 0;
+        let renderedFrameTimes = [];
+        let consecutiveStatusErrors = 0;
+        let streamSessionId = 0;
 
         const elConn = document.getElementById("conn_status");
         const elCamImg = document.getElementById("cam_img");
         const elCamPh = document.getElementById("cam_placeholder");
+        const elStreamBar = document.getElementById("cam_stream_bar");
+        const elStreamInfo = document.getElementById("cam_stream_info");
+        const elBtnToggleStream = document.getElementById("btn_toggle_stream");
         const elBackend = document.getElementById("backend_url");
         const elToken = document.getElementById("auth_token");
         const elBtnReset = document.getElementById("btn_reset");
+
+        function isLocalOrigin(originUrl) {
+            try {
+                const u = new URL(originUrl);
+                return u.hostname === "127.0.0.1" || u.hostname === "localhost";
+            } catch (_) {
+                return false;
+            }
+        }
 
         function normalizeBackend(raw) {
             const val = (raw || "").trim().replace(/\/+$/, "");
@@ -429,10 +484,20 @@
             return "";
         }
 
+        function buildBackendUrl(path, includeTokenQuery = false, cacheBust = false) {
+            const u = new URL(path, liveBackend);
+            if (includeTokenQuery && liveToken) {
+                u.searchParams.set("token", liveToken);
+            }
+            if (cacheBust) {
+                u.searchParams.set("t", String(Date.now()));
+            }
+            return u.toString();
+        }
+
         function renderEvents(events) {
             currentEvents = Array.isArray(events) ? events : [];
             const tbody = document.getElementById("events_tbody");
-            tbody.textContent = "";
             document.getElementById("log_meta").textContent = currentEvents.length + " bản ghi gần nhất";
             if (!currentEvents.length) {
                 const tr = document.createElement("tr");
@@ -441,10 +506,11 @@
                 td.style.color = "#94a3b8";
                 td.textContent = "Chưa có sự kiện phát hiện.";
                 tr.appendChild(td);
-                tbody.appendChild(tr);
+                tbody.replaceChildren(tr);
                 return;
             }
             const limit = Math.min(currentEvents.length, 60);
+            const rows = [];
             for (let i = 0; i < limit; i++) {
                 const ev = currentEvents[i];
                 const tr = document.createElement("tr");
@@ -485,14 +551,14 @@
                 tdAll.textContent = String(ev.total_all ?? 0);
                 tr.appendChild(tdAll);
 
-                tbody.appendChild(tr);
+                rows.push(tr);
             }
+            tbody.replaceChildren(...rows);
         }
 
         function renderSessions(sessions) {
             currentSessions = Array.isArray(sessions) ? sessions : [];
             const tbody = document.getElementById("sessions_tbody");
-            tbody.textContent = "";
             document.getElementById("session_meta").textContent = currentSessions.length + " phiên đã lưu";
             if (!currentSessions.length) {
                 const tr = document.createElement("tr");
@@ -501,9 +567,10 @@
                 td.style.color = "#94a3b8";
                 td.textContent = "Chưa có phiên đếm nào được lưu.";
                 tr.appendChild(td);
-                tbody.appendChild(tr);
+                tbody.replaceChildren(tr);
                 return;
             }
+            const rows = [];
             for (const ss of currentSessions) {
                 const tr = document.createElement("tr");
                 const vals = [
@@ -523,28 +590,34 @@
                     if (idx === 5) { td.style.fontWeight = "700"; }
                     tr.appendChild(td);
                 });
-                tbody.appendChild(tr);
+                rows.push(tr);
             }
+            tbody.replaceChildren(...rows);
         }
 
-        async function loadStaticArchive() {
+        async function loadStaticArchive(offlineHint = false) {
             try {
+                const bust = "?t=" + Date.now();
                 const [sumRes, sesRes, evRes] = await Promise.all([
-                    fetch("./data/summary.json", { cache: "no-store" }),
-                    fetch("./data/session_history.json", { cache: "no-store" }),
-                    fetch("./data/detection_events.json", { cache: "no-store" }),
+                    fetch("./data/summary.json" + bust, { cache: "no-store", signal: AbortSignal.timeout(5000) }),
+                    fetch("./data/session_history.json" + bust, { cache: "no-store", signal: AbortSignal.timeout(5000) }),
+                    fetch("./data/detection_events.json" + bust, { cache: "no-store", signal: AbortSignal.timeout(5000) }),
                 ]);
                 if (sumRes.ok) {
                     const s = await sumRes.json();
                     document.getElementById("cs_val").textContent = String(s.active_counts?.ts ?? 0);
                     document.getElementById("cn_val").textContent = String(s.active_counts?.tn ?? 0);
+                    document.getElementById("cs_label").textContent = "Screws (phiên gần nhất)";
+                    document.getElementById("cn_label").textContent = "Nuts (phiên gần nhất)";
                     document.getElementById("ts_val").textContent = String(s.history_total_screws ?? 0);
                     document.getElementById("tn_val").textContent = String(s.history_total_nuts ?? 0);
                     document.getElementById("ts_label").textContent = "Tổng Screws (lịch sử phiên)";
                     document.getElementById("tn_label").textContent = "Tổng Nuts (lịch sử phiên)";
                     document.getElementById("ai_time").textContent = "< 500";
                     elConn.className = "conn-bar conn-archive";
-                    elConn.textContent = "☁️ Dữ liệu đồng bộ GitHub/Cloudflare (cập nhật " + (s.updated_at || "--") + ")";
+                    elConn.textContent = offlineHint
+                        ? "☁️ Dữ liệu đồng bộ (Camera hiện offline · cập nhật " + (s.updated_at || "--") + ")"
+                        : "☁️ Dữ liệu đồng bộ GitHub/Cloudflare (cập nhật " + (s.updated_at || "--") + ")";
                 }
                 if (sesRes.ok) renderSessions(await sesRes.json());
                 if (evRes.ok) renderEvents(await evRes.json());
@@ -554,41 +627,252 @@
             }
         }
 
-        function stopLiveMode() {
-            if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
-            liveBackend = "";
-            elCamImg.src = "";
+        function revokeAllSnapshotUrls() {
+            if (activeObjectUrl) {
+                URL.revokeObjectURL(activeObjectUrl);
+                activeObjectUrl = "";
+            }
+            for (const u of pendingObjectUrls) {
+                URL.revokeObjectURL(u);
+            }
+            pendingObjectUrls.clear();
+        }
+
+        function stopCameraFeed() {
+            streamSessionId += 1;
+            streamMode = "idle";
+            streamLoaded = false;
+            mjpegErrorCount = 0;
+            snapshotSeq = 0;
+            latestDisplayedSeq = 0;
+            renderedFrameTimes = [];
+            if (mjpegRetryTimer) { clearTimeout(mjpegRetryTimer); mjpegRetryTimer = null; }
+            if (mjpegWatchdogTimer) { clearTimeout(mjpegWatchdogTimer); mjpegWatchdogTimer = null; }
+            for (const tid of snapshotTimers) clearTimeout(tid);
+            snapshotTimers = [];
+            elCamImg.onload = null;
+            elCamImg.onerror = null;
+            elCamImg.removeAttribute("src");
+            revokeAllSnapshotUrls();
             elCamImg.style.display = "none";
             elCamPh.style.display = "block";
+            elStreamBar.style.display = "none";
+        }
+
+        function updateSnapshotFpsCaption() {
+            const now = performance.now();
+            renderedFrameTimes.push(now);
+            while (renderedFrameTimes.length && now - renderedFrameTimes[0] > 3000) {
+                renderedFrameTimes.shift();
+            }
+            const spanSec = renderedFrameTimes.length > 1
+                ? (renderedFrameTimes[renderedFrameTimes.length - 1] - renderedFrameTimes[0]) / 1000
+                : 0;
+            const fps = spanSec > 0.2 ? ((renderedFrameTimes.length - 1) / spanSec) : 0;
+            elStreamInfo.textContent = fps > 0
+                ? "⚡ Luồng Cloudflare trực tiếp (" + fps.toFixed(1) + " FPS · không trễ đệm)"
+                : "⚡ Luồng Cloudflare trực tiếp (đã nhận khung hình)";
+        }
+
+        function startSnapshotStream() {
+            if (!liveBackend) return;
+            stopCameraFeed();
+            const sessionId = streamSessionId;
+            streamMode = "snapshot";
+            elStreamBar.style.display = "flex";
+            elStreamInfo.textContent = "⚡ Đang tải khung hình trực tiếp qua Cloudflare...";
+            elBtnToggleStream.textContent = "Đổi sang MJPEG gốc";
+
+            // Dùng 3 luồng fetch song song (HTTP/2 multiplexed) để tránh Cloudflare đệm 6s của MJPEG và đạt ~7-9 FPS mượt
+            const CONCURRENCY = 3;
+            const workerErrors = new Array(CONCURRENCY).fill(0);
+
+            async function runWorker(workerIdx) {
+                if (!liveBackend || sessionId !== streamSessionId || streamMode !== "snapshot") return;
+                const mySeq = ++snapshotSeq;
+                let failed = false;
+                let unauthorized = false;
+                try {
+                    const headers = liveToken ? { "X-Auth-Token": liveToken } : {};
+                    const url = new URL("/snapshot", liveBackend);
+                    url.searchParams.set("t", String(Date.now()));
+                    url.searchParams.set("w", String(workerIdx));
+                    url.searchParams.set("s", String(mySeq));
+                    const res = await fetch(url.toString(), {
+                        headers,
+                        cache: "no-store",
+                        signal: AbortSignal.timeout(4500),
+                    });
+                    if (res.status === 401) {
+                        unauthorized = true;
+                        throw new Error("HTTP 401");
+                    }
+                    if (!res.ok) throw new Error("HTTP " + res.status);
+                    const blob = await res.blob();
+                    if (sessionId !== streamSessionId || streamMode !== "snapshot") return;
+                    workerErrors[workerIdx] = 0;
+                    if (mySeq > latestDisplayedSeq && blob.size > 0) {
+                        latestDisplayedSeq = mySeq;
+                        const nextUrl = URL.createObjectURL(blob);
+                        pendingObjectUrls.add(nextUrl);
+
+                        const loader = new Image();
+                        loader.onload = () => {
+                            if (sessionId !== streamSessionId || streamMode !== "snapshot") {
+                                pendingObjectUrls.delete(nextUrl);
+                                URL.revokeObjectURL(nextUrl);
+                                return;
+                            }
+                            if (mySeq < latestDisplayedSeq) {
+                                pendingObjectUrls.delete(nextUrl);
+                                URL.revokeObjectURL(nextUrl);
+                                return;
+                            }
+                            const oldUrl = activeObjectUrl;
+                            activeObjectUrl = nextUrl;
+                            pendingObjectUrls.delete(nextUrl);
+                            elCamImg.src = nextUrl;
+                            elCamPh.style.display = "none";
+                            elCamImg.style.display = "block";
+                            streamLoaded = true;
+                            updateSnapshotFpsCaption();
+                            if (oldUrl) URL.revokeObjectURL(oldUrl);
+                        };
+                        loader.onerror = () => {
+                            pendingObjectUrls.delete(nextUrl);
+                            URL.revokeObjectURL(nextUrl);
+                        };
+                        loader.src = nextUrl;
+                    }
+                } catch (_) {
+                    failed = true;
+                    workerErrors[workerIdx] = Math.min(workerErrors[workerIdx] + 1, 6);
+                    if (sessionId === streamSessionId && (!streamLoaded || unauthorized)) {
+                        elStreamInfo.textContent = unauthorized
+                            ? "🔒 Cần nhập X-Auth-Token hợp lệ để xem khung hình camera"
+                            : "⏳ Đang kết nối lại khung hình camera...";
+                    }
+                }
+                if (liveBackend && sessionId === streamSessionId && streamMode === "snapshot") {
+                    const backoffMs = failed
+                        ? Math.min(3000, 400 * Math.pow(2, workerErrors[workerIdx] - 1))
+                        : 15;
+                    const tid = setTimeout(() => runWorker(workerIdx), backoffMs);
+                    snapshotTimers[workerIdx] = tid;
+                }
+            }
+
+            for (let i = 0; i < CONCURRENCY; i++) {
+                const tid = setTimeout(() => runWorker(i), i * 95);
+                snapshotTimers[i] = tid;
+            }
+        }
+
+        function startMjpegFeed() {
+            if (!liveBackend) return;
+            stopCameraFeed();
+            const sessionId = streamSessionId;
+            streamMode = "mjpeg";
+            streamLoaded = false;
+            mjpegErrorCount = 0;
+
+            elCamPh.style.display = "none";
+            elCamImg.style.display = "block";
+            elStreamBar.style.display = "flex";
+            elStreamInfo.textContent = "📡 Luồng MJPEG trực tiếp (có thể chờ ~5-6s qua Cloudflare)...";
+            elBtnToggleStream.textContent = "Đổi sang Cloudflare mượt";
+
+            const attachFeed = () => {
+                if (!liveBackend || sessionId !== streamSessionId || streamMode !== "mjpeg") return;
+                elCamImg.onload = () => {
+                    if (sessionId !== streamSessionId) return;
+                    streamLoaded = true;
+                    mjpegErrorCount = 0;
+                    elStreamInfo.textContent = "📡 Luồng MJPEG trực tiếp đang hoạt động";
+                    if (mjpegWatchdogTimer) { clearTimeout(mjpegWatchdogTimer); mjpegWatchdogTimer = null; }
+                };
+                elCamImg.onerror = () => {
+                    if (!liveBackend || sessionId !== streamSessionId || streamMode !== "mjpeg") return;
+                    mjpegErrorCount += 1;
+                    if (mjpegErrorCount <= 1) {
+                        mjpegRetryTimer = setTimeout(attachFeed, 1500);
+                    } else {
+                        startSnapshotStream();
+                    }
+                };
+                elCamImg.src = buildBackendUrl("/video_feed", true, true);
+
+                if (mjpegWatchdogTimer) clearTimeout(mjpegWatchdogTimer);
+                mjpegWatchdogTimer = setTimeout(() => {
+                    if (liveBackend && sessionId === streamSessionId && streamMode === "mjpeg" && !streamLoaded) {
+                        startSnapshotStream();
+                    }
+                }, 8000);
+            };
+
+            attachFeed();
+        }
+
+        function startBestCameraFeed() {
+            if (isLocalOrigin(liveBackend)) {
+                startMjpegFeed();
+            } else {
+                startSnapshotStream();
+            }
+        }
+
+        function stopLiveMode(clearStorage = true) {
+            pollSessionId += 1;
+            if (pollTimer) { clearTimeout(pollTimer); pollTimer = null; }
+            isPolling = false;
+            lastRenderedEventId = -1;
+            lastRenderedSessionId = -1;
+            liveBackend = "";
+            consecutiveStatusErrors = 0;
+            stopCameraFeed();
             elBtnReset.style.display = "none";
             document.getElementById("cam_fps").textContent = "--";
             document.getElementById("web_fps").textContent = "--";
             document.getElementById("stream_lat").textContent = "--";
-            localStorage.removeItem(STORAGE_BACKEND);
+            if (clearStorage) localStorage.removeItem(STORAGE_BACKEND);
             loadStaticArchive();
         }
 
-        async function pollLiveStatus() {
-            if (!liveBackend) return;
+        async function pollLiveStatus(myPollSession = pollSessionId) {
+            if (!liveBackend || isPolling || myPollSession !== pollSessionId) return;
+            isPolling = true;
             try {
                 const headers = liveToken ? { "X-Auth-Token": liveToken } : {};
-                const res = await fetch(liveBackend + "/status", { headers, cache: "no-store" });
+                const res = await fetch(buildBackendUrl("/status", false, false), {
+                    headers,
+                    cache: "no-store",
+                    signal: AbortSignal.timeout(4000),
+                });
                 if (!res.ok) throw new Error("HTTP " + res.status);
                 const d = await res.json();
+                if (myPollSession !== pollSessionId || !liveBackend) return;
+
+                const wasErrored = consecutiveStatusErrors > 0;
+                consecutiveStatusErrors = 0;
+                if (wasErrored && streamMode === "idle") {
+                    startBestCameraFeed();
+                }
 
                 document.getElementById("cs_val").textContent = String(d.cs ?? 0);
                 document.getElementById("cn_val").textContent = String(d.cn ?? 0);
+                document.getElementById("cs_label").textContent = "Screws hiện tại";
+                document.getElementById("cn_label").textContent = "Nuts hiện tại";
                 document.getElementById("ts_val").textContent = String(d.ts ?? 0);
                 document.getElementById("tn_val").textContent = String(d.tn ?? 0);
                 document.getElementById("ts_label").textContent = "Tổng Screws đã đếm";
                 document.getElementById("tn_label").textContent = "Tổng Nuts đã đếm";
-                document.getElementById("cam_fps").textContent = Number(d.fps ?? 0).toFixed(1);
-                document.getElementById("web_fps").textContent = Number(d.stream_fps ?? 0).toFixed(1);
-                document.getElementById("ai_time").textContent = String(d.ai_time_ms ?? "--");
-                document.getElementById("stream_lat").textContent = d.frame_age_ms != null ? String(d.frame_age_ms) : "--";
+                document.getElementById("cam_fps").textContent = d.connected ? Number(d.fps ?? 0).toFixed(1) : "--";
+                document.getElementById("web_fps").textContent = d.connected ? Number(d.stream_fps ?? d.fps ?? 0).toFixed(1) : "--";
+                document.getElementById("ai_time").textContent = d.connected ? String(d.ai_time_ms ?? "--") : "--";
+                document.getElementById("stream_lat").textContent = (d.connected && d.frame_age_ms != null) ? String(d.frame_age_ms) : "--";
 
                 const aiBadge = document.getElementById("ai_badge");
-                aiBadge.style.color = (d.ai_time_ms > 0 && d.ai_time_ms < 500) ? "#4ade80" : "#fbbf24";
+                aiBadge.style.color = (d.connected && d.ai_time_ms > 0 && d.ai_time_ms < 500) ? "#4ade80" : "#fbbf24";
 
                 if (d.connected) {
                     elConn.className = "conn-bar conn-live";
@@ -598,11 +882,27 @@
                     elConn.textContent = "🟡 Đã nối Tunnel — đang chờ ESP32-S3 gửi khung hình...";
                 }
 
-                if (Array.isArray(d.realtime_events)) renderEvents(d.realtime_events);
-                if (Array.isArray(d.session_history)) renderSessions(d.session_history);
+                if (Array.isArray(d.realtime_events) && d.latest_event_id !== lastRenderedEventId) {
+                    lastRenderedEventId = d.latest_event_id ?? -1;
+                    renderEvents(d.realtime_events);
+                }
+                if (Array.isArray(d.session_history) && d.latest_session_id !== lastRenderedSessionId) {
+                    lastRenderedSessionId = d.latest_session_id ?? -1;
+                    renderSessions(d.session_history);
+                }
             } catch (err) {
+                if (myPollSession !== pollSessionId) return;
+                consecutiveStatusErrors += 1;
                 elConn.className = "conn-bar conn-warn";
-                elConn.textContent = "⚠️ Chưa kết nối được Tunnel (" + err.message + ")";
+                elConn.textContent = err.message === "HTTP 401"
+                    ? "🔒 Máy chủ yêu cầu X-Auth-Token hợp lệ (nhập token và nhấn Kết nối Live)"
+                    : "⚠️ Chưa kết nối được Tunnel (" + err.message + ")";
+            } finally {
+                isPolling = false;
+                if (liveBackend && myPollSession === pollSessionId) {
+                    const delayMs = consecutiveStatusErrors > 0 ? 1000 : 200;
+                    pollTimer = setTimeout(() => pollLiveStatus(myPollSession), delayMs);
+                }
             }
         }
 
@@ -614,19 +914,54 @@
             }
             liveBackend = norm;
             liveToken = (token || "").trim();
+            consecutiveStatusErrors = 0;
+            lastRenderedEventId = -1;
+            lastRenderedSessionId = -1;
             localStorage.setItem(STORAGE_BACKEND, liveBackend);
             if (liveToken) localStorage.setItem(STORAGE_TOKEN, liveToken);
             else localStorage.removeItem(STORAGE_TOKEN);
 
-            const feedUrl = liveBackend + "/video_feed" + (liveToken ? "?token=" + encodeURIComponent(liveToken) : "");
-            elCamPh.style.display = "none";
-            elCamImg.style.display = "block";
-            elCamImg.src = feedUrl;
             elBtnReset.style.display = "inline-block";
+            startBestCameraFeed();
 
-            if (pollTimer) clearInterval(pollTimer);
-            pollLiveStatus();
-            pollTimer = setInterval(pollLiveStatus, 700);
+            pollSessionId += 1;
+            if (pollTimer) { clearTimeout(pollTimer); pollTimer = null; }
+            pollLiveStatus(pollSessionId);
+        }
+
+        elBtnToggleStream.addEventListener("click", () => {
+            if (!liveBackend) return;
+            if (streamMode === "snapshot") {
+                startMjpegFeed();
+            } else {
+                startSnapshotStream();
+            }
+        });
+
+        async function fetchPublishedBackend() {
+            try {
+                const res = await fetch("./data/live_config.json?t=" + Date.now(), {
+                    cache: "no-store",
+                    signal: AbortSignal.timeout(4000),
+                });
+                if (!res.ok) return "";
+                const cfg = await res.json();
+                return normalizeBackend(cfg?.backend_url || "");
+            } catch (_) {
+                return "";
+            }
+        }
+
+        async function probeBackendHealth(originUrl) {
+            try {
+                const res = await fetch(new URL("/health", originUrl).toString(), {
+                    cache: "no-store",
+                    signal: AbortSignal.timeout(4500),
+                });
+                return res.ok;
+            } catch (_) {
+                return false;
+            }
         }
 
         document.getElementById("btn_connect").addEventListener("click", () => {
@@ -634,53 +969,105 @@
         });
         document.getElementById("btn_disconnect").addEventListener("click", () => {
             elBackend.value = "";
-            stopLiveMode();
+            stopLiveMode(true);
         });
         elBtnReset.addEventListener("click", async () => {
             if (!liveBackend) return;
+            if (!confirm("Bạn có chắc chắn muốn Reset bộ đếm hiện tại không?")) return;
             const headers = liveToken ? { "X-Auth-Token": liveToken } : {};
             try {
-                await fetch(liveBackend + "/reset", { method: "POST", headers });
-                pollLiveStatus();
+                const res = await fetch(buildBackendUrl("/reset", false, false), {
+                    method: "POST",
+                    headers,
+                    signal: AbortSignal.timeout(5000),
+                });
+                if (!res.ok) {
+                    throw new Error(res.status === 401 ? "Sai hoặc thiếu X-Auth-Token (HTTP 401)" : "HTTP " + res.status);
+                }
+                if (pollTimer) { clearTimeout(pollTimer); pollTimer = null; }
+                pollLiveStatus(pollSessionId);
             } catch (err) {
                 alert("Reset thất bại: " + err.message);
             }
         });
-        document.getElementById("btn_export").addEventListener("click", () => {
+        function csvCell(val) {
+            const s = String(val ?? "");
+            return /[",\r\n]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s;
+        }
+        document.getElementById("btn_export").addEventListener("click", async () => {
             if (liveBackend) {
-                const url = liveBackend + "/export_csv" + (liveToken ? "?token=" + encodeURIComponent(liveToken) : "");
-                window.open(url, "_blank", "noopener,noreferrer");
+                if (!liveToken) {
+                    window.open(buildBackendUrl("/export_csv", false, false), "_blank", "noopener,noreferrer");
+                    return;
+                }
+                try {
+                    const res = await fetch(buildBackendUrl("/export_csv", false, false), {
+                        headers: { "X-Auth-Token": liveToken },
+                        signal: AbortSignal.timeout(10000),
+                    });
+                    if (!res.ok) throw new Error("HTTP " + res.status);
+                    const blob = await res.blob();
+                    const objUrl = URL.createObjectURL(blob);
+                    const a = document.createElement("a");
+                    a.href = objUrl;
+                    a.download = "lich_su_dem_ai.csv";
+                    a.click();
+                    setTimeout(() => URL.revokeObjectURL(objUrl), 1000);
+                } catch (err) {
+                    alert("Xuất CSV thất bại: " + err.message);
+                }
                 return;
             }
-            const rows = [["ID", "Thoi_gian", "Tang_Screws", "Tang_Nuts", "Tong_Screws", "Tong_Nuts", "Tong_cong"]];
+            const rows = [["ID", "Thời gian", "Đối tượng vừa đếm", "+Screws (Ốc)", "+Nuts (Tán)", "Tổng Screws", "Tổng Nuts", "Tổng cộng"]];
             for (const ev of currentEvents) {
-                rows.push([ev.id, ev.time, ev.delta_s, ev.delta_n, ev.total_s, ev.total_n, ev.total_all]);
+                const parts = [];
+                if (ev.delta_s > 0) parts.push("+" + ev.delta_s + " Screw(s)");
+                if (ev.delta_n > 0) parts.push("+" + ev.delta_n + " Nut(s)");
+                rows.push([ev.id, ev.time, parts.join(", ") || "Không đổi", ev.delta_s, ev.delta_n, ev.total_s, ev.total_n, ev.total_all]);
             }
-            const csv = "\uFEFF" + rows.map(r => r.join(",")).join("\r\n");
+            const csv = "\uFEFF" + rows.map(r => r.map(csvCell).join(",")).join("\r\n");
             const blob = new Blob([csv], { type: "text/csv;charset=utf-8;" });
+            const objUrl = URL.createObjectURL(blob);
             const a = document.createElement("a");
-            a.href = URL.createObjectURL(blob);
+            a.href = objUrl;
             a.download = "bao_cao_dem_oc_tan.csv";
             a.click();
-            URL.revokeObjectURL(a.href);
+            setTimeout(() => URL.revokeObjectURL(objUrl), 1000);
         });
 
-        // Tự động nhận ?backend=... từ URL hoặc từ lần kết nối gần nhất
-        const params = new URLSearchParams(window.location.search);
-        const paramBackend = normalizeBackend(params.get("backend") || "");
-        const savedBackend = normalizeBackend(localStorage.getItem(STORAGE_BACKEND) || "");
-        const savedToken = localStorage.getItem(STORAGE_TOKEN) || "";
-        elToken.value = savedToken;
+        async function initDashboard() {
+            const params = new URLSearchParams(window.location.search);
+            const paramBackend = normalizeBackend(params.get("backend") || "");
+            const savedBackend = normalizeBackend(localStorage.getItem(STORAGE_BACKEND) || "");
+            const savedToken = localStorage.getItem(STORAGE_TOKEN) || "";
+            elToken.value = savedToken;
 
-        if (paramBackend) {
-            elBackend.value = paramBackend;
-            startLiveMode(paramBackend, savedToken);
-        } else if (savedBackend) {
-            elBackend.value = savedBackend;
-            startLiveMode(savedBackend, savedToken);
-        } else {
-            loadStaticArchive();
+            if (paramBackend) {
+                elBackend.value = paramBackend;
+                startLiveMode(paramBackend, savedToken);
+                return;
+            }
+
+            const publishedBackend = await fetchPublishedBackend();
+            const candidates = [];
+            if (publishedBackend) candidates.push(publishedBackend);
+            if (savedBackend && !candidates.includes(savedBackend)) candidates.push(savedBackend);
+
+            for (const candidate of candidates) {
+                if (await probeBackendHealth(candidate)) {
+                    elBackend.value = candidate;
+                    startLiveMode(candidate, savedToken);
+                    return;
+                }
+            }
+
+            if (candidates.length > 0) {
+                elBackend.value = candidates[0];
+            }
+            await loadStaticArchive(candidates.length > 0);
         }
+
+        initDashboard();
     </script>
 </body>
 </html>

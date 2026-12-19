@@ -552,7 +552,7 @@ void esp_nn_depthwise_conv_s8_esp32s3(const data_dims_t *input_dims,
 
     int filter_size = filter_wd * filter_ht * channels * ch_mult;
 
-    // Fast path: Zero-copy 3-row DRAM padding + Dual-Core work-stealing (eliminates 5.95MB PSRAM padding copies!)
+    // Fast path: Zero-copy 3-row DRAM padding + Dual-Core work-stealing
     if (can_use_dram_dw3x3(input_wd, channels, ch_mult, filter_wd, filter_ht,
                            pad_wd, pad_ht, stride_wd, out_wd)) {
         int8_t  *filter_dram = esp_nn_get_shared_filter_dram();
@@ -590,7 +590,8 @@ void esp_nn_depthwise_conv_s8_esp32s3(const data_dims_t *input_dims,
             .activation_min = activation_min,
             .activation_max = activation_max
         };
-        esp_nn_run_parallel(dw3x3_dram_worker, &ctx, (int32_t)out_ht, (out_ht >= 64) ? 8 : 4);
+        int32_t row_chunk = (out_ht >= 64) ? 8 : ((out_ht >= 32) ? 4 : 2);
+        esp_nn_run_parallel(dw3x3_dram_worker, &ctx, (int32_t)out_ht, row_chunk);
         return;
     }
 

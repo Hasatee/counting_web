@@ -25,6 +25,9 @@ venv/
 .vscode/launch.json
 .vscode/ipch/
 
+# Tài liệu thuyết minh & ảnh chụp cục bộ (tránh đẩy file nhị phân nặng lên git)
+photos/
+
 # Wi-Fi real credentials (bảo vệ thông tin cá nhân khi chia sẻ code)
 src/wifi_credentials.h
 

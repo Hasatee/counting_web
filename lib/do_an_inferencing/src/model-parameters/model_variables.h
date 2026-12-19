@@ -68,7 +68,7 @@ const uint8_t ei_dsp_blocks_1188579_1_size = 1;
 ei_model_dsp_t ei_dsp_blocks_1188579_1[ei_dsp_blocks_1188579_1_size] = {
     { // DSP block 3
         3,
-        EI_CLASSIFIER_NN_INPUT_FRAME_SIZE, // output size
+        196608, // output size
         &extract_image_features, // DSP function pointer
         (void*)&ei_dsp_config_1188579_3, // pointer to config struct
         ei_dsp_config_1188579_3_axes, // array of offsets into the input stream, one for each axis
@@ -114,8 +114,8 @@ const ei_learning_block_t ei_learning_blocks_1188579_1[ei_learning_blocks_118857
 
 ei_fill_result_fomo_i8_config_t ei_fill_result_fomo_i8_config_1188579_2 = {
     .threshold = 0.5,
-    .out_width = (EI_CLASSIFIER_INPUT_WIDTH / 8),
-    .out_height = (EI_CLASSIFIER_INPUT_HEIGHT / 8),
+    .out_width = 64,
+    .out_height = 64,
     .object_detection_count = 10,
     .zero_point = -128,
     .scale = 0.00390625
@@ -145,14 +145,14 @@ const ei_impulse_t impulse_1188579_1 = {
     .project_name = "do_an",
     .impulse_id = 1,
     .impulse_name = "Impulse #1",
-    .deploy_version = 1,
+    .deploy_version = 3,
 
-    .nn_input_frame_size = EI_CLASSIFIER_NN_INPUT_FRAME_SIZE,
-    .raw_sample_count = EI_CLASSIFIER_RAW_SAMPLE_COUNT, // note a sample is 1 value from EVERY channel
+    .nn_input_frame_size = 196608,
+    .raw_sample_count = 65536, // note a sample is 1 value from EVERY channel
     .raw_samples_per_frame = 1, // aka total number of input axes/channels
-    .dsp_input_frame_size = EI_CLASSIFIER_DSP_INPUT_FRAME_SIZE,
-    .input_width = EI_CLASSIFIER_INPUT_WIDTH,
-    .input_height = EI_CLASSIFIER_INPUT_HEIGHT,
+    .dsp_input_frame_size = 65536 * 1,
+    .input_width = 256,
+    .input_height = 256,
     .input_frames = 1,
     .interval_ms = 1,
     .frequency = 0,
@@ -172,7 +172,7 @@ const ei_impulse_t impulse_1188579_1 = {
 
     .sensor = EI_CLASSIFIER_SENSOR_CAMERA,
     .fusion_string = "image",
-    .slice_size = (EI_CLASSIFIER_RAW_SAMPLE_COUNT / 4),
+    .slice_size = (65536/4),
     .slices_per_model_window = 4,
 
     .has_anomaly = EI_ANOMALY_TYPE_UNKNOWN,

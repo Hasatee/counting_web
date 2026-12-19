@@ -108,89 +108,6 @@
 #endif
 #endif
 
-#if defined(AI_FCN_INPUT_SIZE) && (AI_FCN_INPUT_SIZE != 320)
-static const uint8_t *ei_get_scaled_fcn_model(const uint8_t *orig_model, size_t model_size) {
-    static uint8_t *s_patched = nullptr;
-    static const uint8_t *s_orig = nullptr;
-    if (s_patched != nullptr && s_orig == orig_model) {
-        return s_patched;
-    }
-    if (s_patched) {
-        ei_free(s_patched);
-        s_patched = nullptr;
-    }
-    s_patched = (uint8_t *)ei_malloc(model_size);
-    if (!s_patched) {
-        return orig_model;
-    }
-    memcpy(s_patched, orig_model, model_size);
-
-    auto read_u32 = [](const uint8_t *b, uint32_t off) -> uint32_t {
-        uint32_t v; memcpy(&v, b + off, 4); return v;
-    };
-    auto read_i32 = [](const uint8_t *b, uint32_t off) -> int32_t {
-        int32_t v; memcpy(&v, b + off, 4); return v;
-    };
-    auto read_u16 = [](const uint8_t *b, uint32_t off) -> uint16_t {
-        uint16_t v; memcpy(&v, b + off, 2); return v;
-    };
-    auto field_off = [&](uint32_t table, uint32_t idx) -> uint32_t {
-        uint32_t vtable = (uint32_t)((int32_t)table - read_i32(s_patched, table));
-        uint16_t vlen = read_u16(s_patched, vtable);
-        uint32_t pos = 4 + idx * 2;
-        if (pos >= vlen) return 0;
-        uint16_t foff = read_u16(s_patched, vtable + pos);
-        return foff ? (table + foff) : 0;
-    };
-
-    const int32_t s = AI_FCN_INPUT_SIZE;
-    int patched_cnt = 0;
-    uint32_t root = read_u32(s_patched, 0);
-    uint32_t sg_f = field_off(root, 2);
-    if (sg_f) {
-        uint32_t sg_vec = sg_f + read_u32(s_patched, sg_f);
-        uint32_t sg_cnt = read_u32(s_patched, sg_vec);
-        if (sg_cnt > 0) {
-            uint32_t sg_elem = sg_vec + 4;
-            uint32_t sg = sg_elem + read_u32(s_patched, sg_elem);
-            uint32_t t_f = field_off(sg, 0);
-            if (t_f) {
-                uint32_t t_vec = t_f + read_u32(s_patched, t_f);
-                uint32_t t_cnt = read_u32(s_patched, t_vec);
-                for (uint32_t i = 0; i < t_cnt; i++) {
-                    uint32_t te = t_vec + 4 + i * 4;
-                    uint32_t t = te + read_u32(s_patched, te);
-                    uint32_t sh_f = field_off(t, 0);
-                    if (!sh_f) continue;
-                    uint32_t sh_vec = sh_f + read_u32(s_patched, sh_f);
-                    uint32_t sh_len = read_u32(s_patched, sh_vec);
-                    if (sh_len != 4) continue;
-                    int32_t d0 = read_i32(s_patched, sh_vec + 4);
-                    int32_t d1 = read_i32(s_patched, sh_vec + 8);
-                    int32_t d2 = read_i32(s_patched, sh_vec + 12);
-                    if (d0 == 1 && d1 == d2) {
-                        int32_t nd = 0;
-                        if (d1 == 320) nd = s;
-                        else if (d1 == 160) nd = s / 2;
-                        else if (d1 == 80)  nd = s / 4;
-                        else if (d1 == 40)  nd = s / 8;
-                        if (nd > 0) {
-                            memcpy(s_patched + sh_vec + 8,  &nd, 4);
-                            memcpy(s_patched + sh_vec + 12, &nd, 4);
-                            patched_cnt++;
-                        }
-                    }
-                }
-            }
-        }
-    }
-    ei_printf("[TFLite FCN] Dynamic scaled FOMO model to %dx%d (grid %dx%d, patched %d tensors)\n",
-              (int)s, (int)s, (int)(s / 8), (int)(s / 8), patched_cnt);
-    s_orig = orig_model;
-    return s_patched;
-}
-#endif
-
 static EI_IMPULSE_ERROR inference_tflite_setup(
     ei_learning_block_config_tflite_graph_t *block_config,
     uint64_t *ctx_start_us,
@@ -203,12 +120,7 @@ static EI_IMPULSE_ERROR inference_tflite_setup(
     *ctx_start_us = ei_read_timer_us();
 
     ei_config_tflite_graph_t *graph_config = (ei_config_tflite_graph_t*)block_config->graph_config;
-#if defined(AI_FCN_INPUT_SIZE) && (AI_FCN_INPUT_SIZE != 320)
-    size_t scaled_base = (size_t)(((uint64_t)graph_config->arena_size * (uint64_t)AI_FCN_INPUT_SIZE * (uint64_t)AI_FCN_INPUT_SIZE) / (320ULL * 320ULL));
-    size_t required_arena_size = scaled_base + (size_t)EI_TFLITE_ESP_NN_ARENA_EXTRA + 100000;
-#else
     size_t required_arena_size = graph_config->arena_size + (size_t)EI_TFLITE_ESP_NN_ARENA_EXTRA;
-#endif
 
 #ifdef EI_CLASSIFIER_ALLOCATION_STATIC
     // Assign a no-op lambda to the "free" function in case of static arena
@@ -246,12 +158,7 @@ static EI_IMPULSE_ERROR inference_tflite_setup(
     if (tflite_first_run) {
         // Map the model into a usable data structure. This doesn't involve any
         // copying or parsing, it's a very lightweight operation.
-#if defined(AI_FCN_INPUT_SIZE) && (AI_FCN_INPUT_SIZE != 320)
-        const uint8_t *model_ptr = ei_get_scaled_fcn_model(graph_config->model, graph_config->model_size);
-        model = tflite::GetModel(model_ptr);
-#else
         model = tflite::GetModel(graph_config->model);
-#endif
         if (model->version() != TFLITE_SCHEMA_VERSION) {
             ei_printf(
                 "Model provided is schema version %d not equal "
@@ -559,14 +466,13 @@ EI_IMPULSE_ERROR run_nn_inference_image_quantized(
     ei_learning_block_config_tflite_graph_t *block_config = (ei_learning_block_config_tflite_graph_t*)config_ptr;
     ei_config_tflite_graph_t *graph_config = (ei_config_tflite_graph_t*)block_config->graph_config;
 
-    // Persistent TFLite Micro context: allocated ONCE in PSRAM and reused across all frames.
-    // Eliminates ~65-95ms/frame of 3.2MB calloc + AllocateTensors() overhead and prevents PSRAM heap fragmentation.
-    static ei_unique_ptr_t s_tensor_arena(nullptr, ei_aligned_free);
+    // Persistent TFLite Micro interpreter & arena: allocated once to avoid PSRAM fragmentation and ~80ms re-init per frame
     static tflite::MicroInterpreter *s_interpreter = nullptr;
     static TfLiteTensor *s_input = nullptr;
     static TfLiteTensor **s_outputs = nullptr;
-    static uint8_t s_outputs_size = 0;
-    static const unsigned char *s_loaded_model = nullptr;
+    static uint32_t s_outputs_size = 0;
+    static const uint8_t *s_loaded_model = nullptr;
+    static ei_unique_ptr_t s_tensor_arena(nullptr, ei_aligned_free);
 #ifdef EI_CLASSIFIER_ENABLE_PROFILER
     static tflite::MicroProfiler *s_profiler = nullptr;
 #else
@@ -662,7 +568,6 @@ EI_IMPULSE_ERROR run_nn_inference_image_quantized(
     TfLiteStatus invoke_status = interpreter->Invoke();
     if (invoke_status != kTfLiteOk) {
         ei_printf("Invoke failed (%d)\n", invoke_status);
-        // Clean reset so next invocation can re-initialize safely without leaking or double-freeing
         delete s_interpreter;
         s_interpreter = nullptr;
         ei_free(s_outputs);

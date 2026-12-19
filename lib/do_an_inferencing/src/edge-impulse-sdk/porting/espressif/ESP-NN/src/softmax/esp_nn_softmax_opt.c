@@ -16,6 +16,7 @@
 
 #include "softmax_common.h"
 #include <stdio.h>
+#include <string.h>
 
 static int32_t *scratch_buf = NULL;
 
@@ -69,6 +70,71 @@ void esp_nn_softmax_s8_opt(const int8_t *input_data,
     int32_t col = 0;
     const int8_t *in_ptr = input_data;
     int8_t *out_ptr = output_data;
+
+    // Bit-exact LUT fast path for int8 softmax with many rows (e.g. FOMO 64x64x3 = 4096 rows):
+    // input_diff = in_ptr[col] - max_in_row only takes integer values in [-255, 0].
+    if (height >= 64 && width > 0 && width <= 16) {
+        int32_t exp_lut[256];
+        for (int32_t d = 0; d <= 255; d++) {
+            int32_t input_diff = -d;
+            if (input_diff >= diff_min) {
+                const int32_t input_diff_rescaled = SAT_HIGH_MUL(input_diff * mask, mult);
+                exp_lut[d] = esp_nn_exp_on_negative_values(input_diff_rescaled);
+            } else {
+                exp_lut[d] = 0;
+            }
+        }
+        int8_t in_chunk[1024];
+        int8_t out_chunk[1024];
+        int32_t row_exp[16];
+        const int32_t rows_per_chunk = 1024 / width;
+
+        for (int32_t r0 = 0; r0 < height; r0 += rows_per_chunk) {
+            int32_t n_rows = (height - r0 > rows_per_chunk) ? rows_per_chunk : (height - r0);
+            size_t chunk_bytes = (size_t)n_rows * (size_t)width;
+            memcpy(in_chunk, in_ptr, chunk_bytes);
+
+            const int8_t *ri = in_chunk;
+            int8_t *ro = out_chunk;
+            for (int32_t r = 0; r < n_rows; r++) {
+                int8_t max_in_row = ri[0];
+                for (col = 1; col < width; col++) {
+                    if (ri[col] > max_in_row) max_in_row = ri[col];
+                }
+
+                int32_t sum_of_exps = 0;
+                for (col = 0; col < width; col++) {
+                    int32_t input_diff = (int32_t)ri[col] - (int32_t)max_in_row;
+                    if (input_diff >= diff_min) {
+                        int32_t exp_raw = exp_lut[-input_diff];
+                        row_exp[col] = exp_raw;
+                        sum_of_exps += DIV_POW2(exp_raw, ACCUM_BITS);
+                    }
+                }
+
+                const int32_t headroom_plus1 = esp_nn_clz32((uint32_t) sum_of_exps);
+                const int32_t shifted_scale = ONE_OVER_ONE_X((sum_of_exps << headroom_plus1) - (1 << 31));
+                const int32_t bits_over_unit = ACCUM_BITS - headroom_plus1 + 31 - (int32_t)sizeof(int8_t) * 8;
+
+                for (col = 0; col < width; col++) {
+                    int32_t input_diff = (int32_t)ri[col] - (int32_t)max_in_row;
+                    if (input_diff >= diff_min) {
+                        const int32_t shifted_output = SAT_HIGH_MUL(shifted_scale, row_exp[col]);
+                        const int32_t result = DIV_POW2(shifted_output, bits_over_unit) - 128;
+                        ro[col] = (int8_t) esp_nn_saturate8(result);
+                    } else {
+                        ro[col] = -128;
+                    }
+                }
+                ri += width;
+                ro += width;
+            }
+            memcpy(out_ptr, out_chunk, chunk_bytes);
+            in_ptr  += chunk_bytes;
+            out_ptr += chunk_bytes;
+        }
+        return;
+    }
 
     for (int row_idx = 0; row_idx < height; row_idx++) {
         int8_t max_in_row = in_ptr[0];

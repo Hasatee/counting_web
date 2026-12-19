@@ -169,16 +169,16 @@ def after_upload(source, target, env):
     server_env.setdefault("ALLOW_INSECURE_DEFAULT_PSK", "1")
 
     try:
-        log_file = LOG_FILE.open("ab")
-        process = subprocess.Popen(
-            [python_bin, "-u", str(SERVER_FILE)],
-            cwd=str(PROJECT_DIR),
-            env=server_env,
-            stdin=subprocess.DEVNULL,
-            stdout=log_file,
-            stderr=subprocess.STDOUT,
-            creationflags=flags,
-        )
+        with LOG_FILE.open("ab") as log_file:
+            process = subprocess.Popen(
+                [python_bin, "-u", str(SERVER_FILE)],
+                cwd=str(PROJECT_DIR),
+                env=server_env,
+                stdin=subprocess.DEVNULL,
+                stdout=log_file,
+                stderr=subprocess.STDOUT,
+                creationflags=flags,
+            )
     except Exception as exc:
         print(f"[Post-Upload] Khong the khoi chay server: {exc}")
         open_dashboard()

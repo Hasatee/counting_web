@@ -74,7 +74,7 @@ def main():
 
     summary = {
         "project": "Hệ Thống Phân Loại & Đếm Đối Tượng AI (ESP32-S3 FOMO)",
-        "model": "Edge Impulse FOMO MobileNetV2 0.35 INT8 (256x256 FCN -> lưới 32x32)",
+        "model": "Edge Impulse FOMO MobileNetV2 0.35 INT8 (256x256 -> lưới 64x64)",
         "camera_resolution": "320x320",
         "ai_latency_target_ms": 500,
         "updated_at": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),

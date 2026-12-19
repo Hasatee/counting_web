@@ -126,10 +126,18 @@ bool convert_image(uint8_t *src, uint16_t width, uint16_t height, pixformat_t fo
     }
 
     if (format == PIXFORMAT_RGB565 || format == PIXFORMAT_GRAYSCALE) {
-        // Direct scanline processing (Zero intermediate allocation, zero format conversion overhead!)
+        // RGB565_to_YCC trong fast_jpge.cpp đã tự burst từng scanline từ PSRAM vào DRAM nội
+        // nên không copy trung gian 2 lần cho PIXFORMAT_RGB565 (chỉ burst cho GRAYSCALE).
         size_t line_stride = width * src_channels;
+        uint8_t dram_line[640];
+        bool use_dram_burst = (format == PIXFORMAT_GRAYSCALE && line_stride <= sizeof(dram_line));
         for (int i = 0; i < height; i++) {
-            if (!dst_image.process_scanline(src + (i * line_stride))) {
+            const uint8_t *row_ptr = src + (i * line_stride);
+            if (use_dram_burst) {
+                memcpy(dram_line, row_ptr, line_stride);
+                row_ptr = dram_line;
+            }
+            if (!dst_image.process_scanline(row_ptr)) {
                 ESP_LOGE(TAG, "JPG process line %u failed", i);
                 return false;
             }

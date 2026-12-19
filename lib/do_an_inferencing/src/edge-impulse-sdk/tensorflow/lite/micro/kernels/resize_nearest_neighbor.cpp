@@ -90,13 +90,53 @@ TfLiteStatus Eval(TfLiteContext* context, TfLiteNode* node) {
         tflite::micro::GetTensorShape(output),
         tflite::micro::GetTensorData<int32_t>(output));
   } else if (output->type == kTfLiteInt8) {
-    reference_ops::ResizeNearestNeighbor(
-        op_params, tflite::micro::GetTensorShape(input),
-        tflite::micro::GetTensorData<int8_t>(input),
-        tflite::micro::GetTensorShape(size),
-        tflite::micro::GetTensorData<int32_t>(size),
-        tflite::micro::GetTensorShape(output),
-        tflite::micro::GetTensorData<int8_t>(output));
+    const RuntimeShape in_shape = tflite::micro::GetTensorShape(input);
+    const RuntimeShape out_shape = tflite::micro::GetTensorShape(output);
+    const int32_t* out_size_data = tflite::micro::GetTensorData<int32_t>(size);
+    const int32_t batches = in_shape.Dims(0);
+    const int32_t in_h = in_shape.Dims(1);
+    const int32_t in_w = in_shape.Dims(2);
+    const int32_t depth = in_shape.Dims(3);
+    const int32_t out_h = out_size_data[0];
+    const int32_t out_w = out_size_data[1];
+    const size_t in_row_bytes = static_cast<size_t>(in_w) * static_cast<size_t>(depth);
+    const size_t out_row_bytes = static_cast<size_t>(out_w) * static_cast<size_t>(depth);
+
+    // Bit-exact 2x integer nearest-neighbor upsampling in DRAM burst (avoids per-pixel float div in PSRAM)
+    if (!op_params.align_corners && !op_params.half_pixel_centers &&
+        out_h == in_h * 2 && out_w == in_w * 2 &&
+        in_row_bytes <= 2048 && out_row_bytes <= 4096) {
+      int8_t in_row_buf[2048];
+      int8_t out_row_buf[4096];
+      const int8_t* src_base = tflite::micro::GetTensorData<int8_t>(input);
+      int8_t* dst_base = tflite::micro::GetTensorData<int8_t>(output);
+      for (int32_t b = 0; b < batches; ++b) {
+        const int8_t* src_b = src_base + static_cast<size_t>(b) * in_h * in_row_bytes;
+        int8_t* dst_b = dst_base + static_cast<size_t>(b) * out_h * out_row_bytes;
+        for (int32_t iy = 0; iy < in_h; ++iy) {
+          memcpy(in_row_buf, src_b + static_cast<size_t>(iy) * in_row_bytes, in_row_bytes);
+          int8_t* op = out_row_buf;
+          const int8_t* ip = in_row_buf;
+          for (int32_t ix = 0; ix < in_w; ++ix) {
+            memcpy(op, ip, static_cast<size_t>(depth));
+            memcpy(op + depth, ip, static_cast<size_t>(depth));
+            ip += depth;
+            op += depth * 2;
+          }
+          int8_t* dst_y = dst_b + static_cast<size_t>(iy * 2) * out_row_bytes;
+          memcpy(dst_y, out_row_buf, out_row_bytes);
+          memcpy(dst_y + out_row_bytes, out_row_buf, out_row_bytes);
+        }
+      }
+    } else {
+      reference_ops::ResizeNearestNeighbor(
+          op_params, in_shape,
+          tflite::micro::GetTensorData<int8_t>(input),
+          tflite::micro::GetTensorShape(size),
+          out_size_data,
+          out_shape,
+          tflite::micro::GetTensorData<int8_t>(output));
+    }
   } else if (output->type == kTfLiteInt16) {
     reference_ops::ResizeNearestNeighbor(
         op_params, tflite::micro::GetTensorShape(input),

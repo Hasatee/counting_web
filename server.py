@@ -45,6 +45,7 @@ if hasattr(sys.stdout, 'reconfigure'):
 import secrets
 
 app = Flask(__name__)
+app.config["MAX_CONTENT_LENGTH"] = 2 * 1024 * 1024  # Giới hạn 2 MB tránh tấn công tràn RAM qua /upload
 
 # ----- ĐẶC TẢ GIAO THỨC TRUYỀN DẪN TCP STREAM V3 -----
 MAGIC_V2 = 0xAA55AA55
@@ -57,7 +58,7 @@ HEADER_SIZE = struct.calcsize(HEADER_FMT)
 # ----- CÁC TỆP DỮ LIỆU BỀN VỮNG -----
 SESSION_FILE = Path(__file__).resolve().parent / "session_history.json"
 EVENTS_FILE = Path(__file__).resolve().parent / "detection_events.jsonl"
-STATE_FILE = Path(__file__).resolve().parent / "server_state.json"
+STATE_FILE = Path(os.environ.get("SERVER_STATE_FILE", str(Path(__file__).resolve().parent / "server_state.json")))
 SERVER_SCRIPT_MTIME = int(Path(__file__).resolve().stat().st_mtime)
 
 # ----- TRẠNG THÁI TOÀN CỤC & ĐỒNG BỘ ĐA LUỒNG -----
@@ -80,6 +81,8 @@ active_handlers_sem = threading.Semaphore(MAX_CONCURRENT_TCP_CLIENTS)
 # Đồng bộ hóa đa luồng (RLock cho phép gọi lồng nhau an toàn)
 data_lock = threading.RLock()
 frame_cond = threading.Condition(data_lock)
+file_io_lock = threading.Lock()
+SAVE_STATE_ON_EXIT = True
 
 # Quản lý kết nối TCP Socket đang hoạt động
 active_stream_conn = None
@@ -94,6 +97,24 @@ session_start_dt = datetime.datetime.now()
 
 auto_generated_tcp_token = ""
 auto_generated_web_token = ""
+
+
+def _atomic_write_json(target_path: Path, payload, ensure_ascii: bool = True):
+    """Ghi tệp JSON nguyên tử (tmp + os.replace) dưới file_io_lock để chống hỏng tệp khi crash hoặc ghi đồng thời."""
+    with file_io_lock:
+        tmp_path = target_path.with_name(f"{target_path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+        try:
+            with open(tmp_path, "w", encoding="utf-8") as f:
+                json.dump(payload, f, ensure_ascii=ensure_ascii, indent=2)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp_path, target_path)
+        finally:
+            if tmp_path.exists():
+                try:
+                    tmp_path.unlink()
+                except Exception:
+                    pass
 
 
 def save_server_state():
@@ -113,8 +134,7 @@ def save_server_state():
                 state["auto_generated_tcp_token"] = auto_generated_tcp_token
             if auto_generated_web_token:
                 state["auto_generated_web_token"] = auto_generated_web_token
-        with open(STATE_FILE, "w", encoding="utf-8") as f:
-            json.dump(state, f, indent=2)
+        _atomic_write_json(STATE_FILE, state, ensure_ascii=True)
     except Exception as e:
         print(f"[State] Lỗi lưu {STATE_FILE.name}: {e}", flush=True)
 
@@ -220,12 +240,11 @@ def load_session_history():
 
 
 def save_session_history():
-    """Lưu lịch sử các phiên đếm ra tệp JSON để không bị mất khi khởi động lại máy chủ."""
+    """Lưu lịch sử các phiên đếm ra tệp JSON nguyên tử để không bị mất khi khởi động lại máy chủ."""
     try:
         with data_lock:
             records = list(session_history)
-        with open(SESSION_FILE, "w", encoding="utf-8") as f:
-            json.dump(records, f, ensure_ascii=False, indent=2)
+        _atomic_write_json(SESSION_FILE, records, ensure_ascii=False)
     except Exception as e:
         print(f"[Lịch sử] Lỗi lưu {SESSION_FILE.name}: {e}", flush=True)
 
@@ -341,6 +360,8 @@ if new_token_generated:
 
 def _graceful_exit():
     """Tự động lưu lại trạng thái server khi tắt tiến trình (phiên đếm tiếp tục được bảo toàn qua server_state.json)."""
+    if not SAVE_STATE_ON_EXIT:
+        return
     try:
         save_server_state()
     except Exception:
@@ -350,24 +371,24 @@ def _graceful_exit():
 atexit.register(_graceful_exit)
 
 def is_request_authenticated():
-    """Kiểm tra quyền truy cập của request dựa trên SERVER_AUTH_TOKEN."""
+    """Kiểm tra quyền truy cập của request dựa trên SERVER_AUTH_TOKEN (chống timing attack)."""
     if not SERVER_AUTH_TOKEN:
         return True
 
     # 1. Header X-Auth-Token hoặc X-API-Key
     req_token = request.headers.get("X-Auth-Token") or request.headers.get("X-API-Key")
-    if req_token and req_token.strip() == SERVER_AUTH_TOKEN:
+    if req_token and secrets.compare_digest(req_token.strip(), SERVER_AUTH_TOKEN):
         return True
 
     # 2. Tham số query string ?token=...
     query_token = request.args.get("token")
-    if query_token and query_token.strip() == SERVER_AUTH_TOKEN:
+    if query_token and secrets.compare_digest(query_token.strip(), SERVER_AUTH_TOKEN):
         return True
 
     # 3. Header Authorization: Bearer <token>
     auth_header = request.headers.get("Authorization", "")
     if auth_header.startswith("Bearer "):
-        if auth_header[7:].strip() == SERVER_AUTH_TOKEN:
+        if secrets.compare_digest(auth_header[7:].strip(), SERVER_AUTH_TOKEN):
             return True
 
     return False
@@ -890,7 +911,7 @@ INDEX_HTML = """
 
     <div class="img-container" id="img_container">
         <div class="img-box" id="img_box">
-            <img id="cam" class="render-native" width="320" height="320" src="/video_feed" alt="Đang kết nối camera...">
+            <img id="cam" class="render-native" width="320" height="320" alt="Đang kết nối camera...">
         </div>
         <div class="quality-toggle">
             <button id="btn_native" class="q-btn active" onclick="setRenderMode('native')">🎯 Chuẩn gốc 320×320 (1:1)</button>
@@ -990,8 +1011,9 @@ INDEX_HTML = """
         let activeEpoch = 0;
         let isResetting = false;
         let isConnected = false;
-        let lastFrameTimestamp = performance.now();
-        let frameCount = 0;
+        let isPollingStatus = false;
+        let authPromptActive = false;
+        let authRejected = false;
         const camImg = document.getElementById('cam');
         const imgBox = document.getElementById('img_box');
 
@@ -1007,18 +1029,24 @@ INDEX_HTML = """
         }
 
         function authFetch(url, options = {}) {
-            options.headers = options.headers || {};
+            options.headers = Object.assign({}, options.headers || {});
             if (authToken) {
                 options.headers['X-Auth-Token'] = authToken;
             }
             return fetch(url, options).then(res => {
-                if (res.status === 401) {
+                if (res.status === 401 && !authPromptActive) {
+                    authPromptActive = true;
                     const entered = prompt("Máy chủ yêu cầu mã xác thực (SERVER_AUTH_TOKEN). Vui lòng nhập token:");
-                    if (entered) {
+                    authPromptActive = false;
+                    if (entered && entered.trim()) {
                         authToken = entered.trim();
+                        authRejected = false;
                         localStorage.setItem('server_auth_token', authToken);
                         options.headers['X-Auth-Token'] = authToken;
+                        camImg.src = getFeedUrl();
                         return fetch(url, options);
+                    } else {
+                        authRejected = true;
                     }
                 }
                 return res;
@@ -1028,6 +1056,9 @@ INDEX_HTML = """
         function getFeedUrl() {
             return '/video_feed' + (authToken ? '?token=' + encodeURIComponent(authToken) + '&' : '?') + 't=' + Date.now();
         }
+
+        // Khởi tạo nguồn luồng camera kèm token ngay từ lần tải đầu tiên
+        camImg.src = getFeedUrl();
 
         // Chuyển đổi chế độ hiển thị Chuẩn gốc 320x320 (1:1) / Phóng to HD (440x440)
         function setRenderMode(mode) {
@@ -1045,88 +1076,139 @@ INDEX_HTML = """
             }
         }
 
-        // Đo FPS hiển thị & độ phân giải thực tế trên Web trực tiếp từ sự kiện load frame
+        // Cập nhật độ phân giải thực tế trên Web trực tiếp từ sự kiện load frame
         camImg.onload = () => {
             if (camImg.naturalWidth > 0 && camImg.naturalHeight > 0) {
                 document.getElementById('cam_res').innerText = camImg.naturalWidth + '×' + camImg.naturalHeight;
-            }
-            frameCount++;
-            const now = performance.now();
-            if (now - lastFrameTimestamp >= 1000) {
-                const fps = ((frameCount * 1000) / (now - lastFrameTimestamp)).toFixed(1);
-                document.getElementById('web_fps').innerText = fps;
-                frameCount = 0;
-                lastFrameTimestamp = now;
             }
         };
 
         // Tự phục hồi luồng hình ảnh nếu bị treo hoặc mất kết nối
         camImg.onerror = () => {
             document.getElementById('web_fps').innerText = "--";
+            if (authRejected) return;
             setTimeout(() => {
-                camImg.src = getFeedUrl();
-            }, 800);
+                if (!authRejected) {
+                    camImg.src = getFeedUrl();
+                }
+            }, 1200);
         };
 
         let stallCount = 0;
 
-        // Render bảng sự kiện thời gian thực (Chỉ gọi khi có event_id mới)
+        // Render bảng sự kiện thời gian thực an toàn XSS bằng DOM API (Chỉ gọi khi có event_id mới)
         function renderRealtimeTable(events) {
             const tbody = document.getElementById('events_tbody');
             if (!events || events.length === 0) {
-                tbody.innerHTML = '<tr class="empty-row"><td colspan="5">Chưa có sự kiện đếm nào trong phiên hiện tại...</td></tr>';
+                const tr = document.createElement('tr');
+                tr.className = 'empty-row';
+                const td = document.createElement('td');
+                td.colSpan = 5;
+                td.textContent = 'Chưa có sự kiện đếm nào trong phiên hiện tại...';
+                tr.appendChild(td);
+                tbody.replaceChildren(tr);
                 return;
             }
 
-            let html = '';
+            const rows = [];
             events.forEach((ev, idx) => {
-                let badgeHtml = '';
+                const tr = document.createElement('tr');
+                if (idx === 0) tr.className = 'row-new';
+
+                const tdTime = document.createElement('td');
+                tdTime.style.fontFamily = 'monospace';
+                tdTime.style.fontSize = '11px';
+                tdTime.textContent = String(ev.time ?? '--');
+                tr.appendChild(tdTime);
+
+                const tdBadge = document.createElement('td');
                 if (ev.delta_s > 0) {
-                    badgeHtml += `<span class="badge-item badge-s">+${ev.delta_s} Screw</span>`;
+                    const span = document.createElement('span');
+                    span.className = 'badge-item badge-s';
+                    span.textContent = '+' + ev.delta_s + ' Screw';
+                    tdBadge.appendChild(span);
                 }
                 if (ev.delta_n > 0) {
-                    badgeHtml += `<span class="badge-item badge-n">+${ev.delta_n} Nut</span>`;
+                    const span = document.createElement('span');
+                    span.className = 'badge-item badge-n';
+                    span.textContent = '+' + ev.delta_n + ' Nut';
+                    tdBadge.appendChild(span);
                 }
-                const isNew = (idx === 0) ? ' class="row-new"' : '';
-                html += `<tr${isNew}>
-                    <td style="font-family: monospace; font-size: 11px;">${ev.time}</td>
-                    <td>${badgeHtml}</td>
-                    <td style="font-weight: 700; color: #f87171;">${ev.total_s}</td>
-                    <td style="font-weight: 700; color: #4ade80;">${ev.total_n}</td>
-                    <td style="font-weight: 800; color: #38bdf8;">${ev.total_all}</td>
-                </tr>`;
+                tr.appendChild(tdBadge);
+
+                const tdTs = document.createElement('td');
+                tdTs.style.fontWeight = '700';
+                tdTs.style.color = '#f87171';
+                tdTs.textContent = String(ev.total_s ?? 0);
+                tr.appendChild(tdTs);
+
+                const tdTn = document.createElement('td');
+                tdTn.style.fontWeight = '700';
+                tdTn.style.color = '#4ade80';
+                tdTn.textContent = String(ev.total_n ?? 0);
+                tr.appendChild(tdTn);
+
+                const tdAll = document.createElement('td');
+                tdAll.style.fontWeight = '800';
+                tdAll.style.color = '#38bdf8';
+                tdAll.textContent = String(ev.total_all ?? 0);
+                tr.appendChild(tdAll);
+
+                rows.push(tr);
             });
-            tbody.innerHTML = html;
+            tbody.replaceChildren(...rows);
         }
 
-        // Render bảng lịch sử các phiên đếm
+        // Render bảng lịch sử các phiên đếm an toàn XSS bằng DOM API
         function renderSessionTable(sessions) {
             const tbody = document.getElementById('sessions_tbody');
             if (!sessions || sessions.length === 0) {
-                tbody.innerHTML = '<tr class="empty-row"><td colspan="6">Chưa có phiên đếm nào được lưu trước đó...</td></tr>';
+                const tr = document.createElement('tr');
+                tr.className = 'empty-row';
+                const td = document.createElement('td');
+                td.colSpan = 6;
+                td.textContent = 'Chưa có phiên đếm nào được lưu trước đó...';
+                tr.appendChild(td);
+                tbody.replaceChildren(tr);
                 return;
             }
 
-            let html = '';
+            const rows = [];
             sessions.forEach(ss => {
-                html += `<tr>
-                    <td style="font-weight: 700; color: #f59e0b;">#${ss.session_id}</td>
-                    <td>${ss.start_time}</td>
-                    <td>${ss.end_time}</td>
-                    <td style="font-weight: 700; color: #f87171;">${ss.total_screws}</td>
-                    <td style="font-weight: 700; color: #4ade80;">${ss.total_nuts}</td>
-                    <td style="font-weight: 800; color: #38bdf8;">${ss.total_items}</td>
-                </tr>`;
+                const tr = document.createElement('tr');
+                const cols = [
+                    { text: '#' + String(ss.session_id ?? ''), weight: '700', color: '#f59e0b' },
+                    { text: String(ss.start_time ?? '--'), weight: '', color: '' },
+                    { text: String(ss.end_time ?? '--'), weight: '', color: '' },
+                    { text: String(ss.total_screws ?? 0), weight: '700', color: '#f87171' },
+                    { text: String(ss.total_nuts ?? 0), weight: '700', color: '#4ade80' },
+                    { text: String(ss.total_items ?? 0), weight: '800', color: '#38bdf8' }
+                ];
+                cols.forEach(c => {
+                    const td = document.createElement('td');
+                    if (c.weight) td.style.fontWeight = c.weight;
+                    if (c.color) td.style.color = c.color;
+                    td.textContent = c.text;
+                    tr.appendChild(td);
+                });
+                rows.push(tr);
             });
-            tbody.innerHTML = html;
+            tbody.replaceChildren(...rows);
         }
 
-        // Polling trạng thái đếm số với tần số cao (60ms)
-        setInterval(() => {
-            if (isResetting) return;
+        // Polling trạng thái tuần tự (tránh chồng chéo request & bão prompt khi gặp 401)
+        function pollStatusLoop() {
+            if (isResetting || isPollingStatus || authRejected) {
+                setTimeout(pollStatusLoop, authRejected ? 2000 : 120);
+                return;
+            }
+            isPollingStatus = true;
 
             authFetch('/status')
-                .then(r => r.json())
+                .then(r => {
+                    if (!r.ok) throw new Error('HTTP ' + r.status);
+                    return r.json();
+                })
                 .then(d => {
                     const connBadge = document.getElementById('conn_status');
                     const clientInfo = document.getElementById('client_info');
@@ -1151,7 +1233,7 @@ INDEX_HTML = """
                         clientInfo.innerText = 'Camera IP: Đang kết nối...';
                     }
 
-                    if (d.epoch >= activeEpoch) {
+                    if (typeof d.epoch === 'number' && d.epoch >= activeEpoch) {
                         activeEpoch = d.epoch;
                         document.getElementById('cs').innerText = d.cs;
                         document.getElementById('cn').innerText = d.cn;
@@ -1222,37 +1304,53 @@ INDEX_HTML = """
                         renderSessionTable([]);
                     }
                 })
-                .catch(() => {});
-        }, 60);
+                .catch(() => {})
+                .finally(() => {
+                    isPollingStatus = false;
+                    setTimeout(pollStatusLoop, authRejected ? 2000 : 100);
+                });
+        }
+        pollStatusLoop();
 
         // Xử lý Reset bộ đếm
         function handleReset() {
             isResetting = true;
-            document.getElementById('cs').innerText = 0;
-            document.getElementById('cn').innerText = 0;
-            document.getElementById('ts').innerText = 0;
-            document.getElementById('tn').innerText = 0;
+            authRejected = false;
 
             authFetch('/reset', { method: 'POST' })
-                .then(r => r.json())
+                .then(r => {
+                    if (!r.ok) throw new Error('HTTP ' + r.status);
+                    return r.json();
+                })
                 .then(data => {
-                    activeEpoch = data.epoch;
+                    if (typeof data.epoch === 'number') {
+                        activeEpoch = data.epoch;
+                    }
+                    document.getElementById('cs').innerText = 0;
+                    document.getElementById('cn').innerText = 0;
+                    document.getElementById('ts').innerText = 0;
+                    document.getElementById('tn').innerText = 0;
                     lastRenderedEventId = -1;
                     lastRenderedSessionId = -1;
                     setTimeout(() => {
                         isResetting = false;
                     }, 500);
                 })
-                .catch(() => {
+                .catch(err => {
                     isResetting = false;
+                    alert("Không thể Reset bộ đếm (" + err.message + ")");
                 });
         }
 
         // Xử lý Xóa lịch sử
         function handleClearHistory() {
             if (!confirm("Bạn có chắc chắn muốn xóa toàn bộ lịch sử đếm không?")) return;
+            authRejected = false;
             authFetch('/clear_history', { method: 'POST' })
-                .then(r => r.json())
+                .then(r => {
+                    if (!r.ok) throw new Error('HTTP ' + r.status);
+                    return r.json();
+                })
                 .then(() => {
                     lastRenderedEventId = -1;
                     lastRenderedSessionId = -1;
@@ -1264,9 +1362,26 @@ INDEX_HTML = """
                 });
         }
 
-        // Xử lý Tải file Excel CSV
+        // Xử lý Tải file Excel CSV (dùng fetch + X-Auth-Token header để không lộ token trên URL khi có token)
         function handleExportCSV() {
-            window.location.href = '/export_csv' + (authToken ? '?token=' + encodeURIComponent(authToken) : '');
+            if (!authToken) {
+                window.location.href = '/export_csv';
+                return;
+            }
+            authFetch('/export_csv')
+                .then(r => {
+                    if (!r.ok) throw new Error('HTTP ' + r.status);
+                    return r.blob();
+                })
+                .then(blob => {
+                    const url = URL.createObjectURL(blob);
+                    const a = document.createElement('a');
+                    a.href = url;
+                    a.download = 'lich_su_dem_ai.csv';
+                    a.click();
+                    setTimeout(() => URL.revokeObjectURL(url), 1000);
+                })
+                .catch(err => alert("Lỗi khi xuất CSV: " + err.message));
         }
     </script>
 </body>
@@ -1480,18 +1595,28 @@ def stream_client_handler(conn, addr):
             esp32_connected = True
             frame_cond.notify_all()
 
-        # Xử lý đồng bộ Epoch gói tin đầu tiên an toàn (chống xóa nhầm số đếm khi khởi động lại server)
+        # Xử lý đồng bộ Epoch gói tin đầu tiên an toàn (chống xóa nhầm số đếm khi khởi động lại server
+        # và tự động lưu phiên trước vào lịch sử nếu ESP32 vừa reset cứng về epoch=0, ts=0, tn=0)
+        ack_to_send = None
         with data_lock:
             if ep >= server_epoch:
                 # ESP32 có epoch >= server_epoch: Đồng bộ server theo ESP32, KHÔNG reset ESP32
                 server_epoch = ep
             else:
-                # ep < server_epoch: Người dùng đã bấm Reset trên Web trong lúc ESP32 offline -> gửi ACK
-                ack_packet = struct.pack("<I", (0x55AA << 16) | (server_epoch & 0xFFFF))
-                try:
-                    conn.sendall(ack_packet)
-                except Exception:
-                    return
+                # Nếu ESP32 vừa khởi động lại phần cứng (ep=0, ts=0, tn=0) trong khi server còn số đếm chưa lưu
+                if ep == 0 and ts == 0 and tn == 0 and (current_data.get("ts", 0) > 0 or current_data.get("tn", 0) > 0):
+                    record_current_session_to_history()
+                    current_data["ts"] = 0
+                    current_data["tn"] = 0
+                    save_server_state()
+                # ep < server_epoch: Gửi ACK đồng bộ epoch mới về ESP32
+                ack_to_send = struct.pack("<I", (0x55AA << 16) | (server_epoch & 0xFFFF))
+
+        if ack_to_send is not None:
+            try:
+                conn.sendall(ack_to_send)
+            except Exception:
+                return
 
         with frame_cond:
             latest_frame = first_payload
@@ -1536,9 +1661,12 @@ def stream_client_handler(conn, addr):
             if not payload:
                 break
 
-            # Đồng bộ Epoch khi có lệnh Reset
-            if (server_epoch & 0xFFFF) != (ep & 0xFFFF):
-                ack_packet = struct.pack("<I", (0x55AA << 16) | (server_epoch & 0xFFFF))
+            # Đồng bộ Epoch khi có lệnh Reset (đọc server_epoch an toàn dưới data_lock)
+            ack_packet = None
+            with data_lock:
+                if (server_epoch & 0xFFFF) != (ep & 0xFFFF):
+                    ack_packet = struct.pack("<I", (0x55AA << 16) | (server_epoch & 0xFFFF))
+            if ack_packet is not None:
                 try:
                     conn.sendall(ack_packet)
                 except Exception:
@@ -1618,13 +1746,6 @@ def tcp_stream_worker():
     while True:
         try:
             conn, addr = server_sock.accept()
-            # Bỏ qua thăm dò nội bộ 127.0.0.1 của script kiểm tra
-            if addr[0] == '127.0.0.1':
-                try:
-                    conn.close()
-                except Exception:
-                    pass
-                continue
 
             # Giới hạn số handler TCP đồng thời (chống tràn tài nguyên / cạn kiệt thread)
             if not active_handlers_sem.acquire(blocking=False):
@@ -1701,7 +1822,7 @@ def is_allowed_cors_origin(origin):
     host = parsed.hostname.lower()
     if host == "mo-hinh-dem-va-phan-loai.pages.dev" or host.endswith(".mo-hinh-dem-va-phan-loai.pages.dev"):
         return True
-    if host.startswith("mo-hinh-dem-va-phan-loai.") and host.endswith(".workers.dev"):
+    if host == "mo-hinh-dem-va-phan-loai.xuongsuper2004.workers.dev":
         return True
     return False
 
@@ -1714,7 +1835,7 @@ def handle_cors_preflight():
             resp = Response("", status=204)
             resp.headers["Access-Control-Allow-Origin"] = origin
             resp.headers["Access-Control-Allow-Methods"] = "GET, POST, OPTIONS"
-            resp.headers["Access-Control-Allow-Headers"] = "Content-Type, X-Auth-Token"
+            resp.headers["Access-Control-Allow-Headers"] = "Content-Type, X-Auth-Token, X-API-Key, Authorization"
             resp.headers["Access-Control-Max-Age"] = "600"
             resp.headers["Vary"] = "Origin"
             return resp
@@ -1726,7 +1847,7 @@ def attach_cors_headers(response):
     origin = request.headers.get("Origin", "")
     if is_allowed_cors_origin(origin):
         response.headers["Access-Control-Allow-Origin"] = origin
-        response.headers["Access-Control-Allow-Headers"] = "Content-Type, X-Auth-Token"
+        response.headers["Access-Control-Allow-Headers"] = "Content-Type, X-Auth-Token, X-API-Key, Authorization"
         response.headers["Access-Control-Allow-Methods"] = "GET, POST, OPTIONS"
         response.headers["Vary"] = "Origin"
     return response
@@ -1744,21 +1865,26 @@ def upload():
     """Endpoint tương thích ngược qua HTTP POST"""
     global latest_frame, latest_frame_time, current_data, server_epoch, esp32_connected, frame_generation
 
+    payload = request.data
+    if not payload or len(payload) > 500000:
+        return jsonify({"error": "Invalid payload size"}), 400
+
     client_epoch = request.args.get('epoch', default=0, type=int)
-    cs = request.args.get('cs', default=0, type=int)
-    cn = request.args.get('cn', default=0, type=int)
-    ts = request.args.get('ts', default=0, type=int)
-    tn = request.args.get('tn', default=0, type=int)
+    cs = max(0, request.args.get('cs', default=0, type=int))
+    cn = max(0, request.args.get('cn', default=0, type=int))
+    ts = max(0, request.args.get('ts', default=0, type=int))
+    tn = max(0, request.args.get('tn', default=0, type=int))
 
     with frame_cond:
-        latest_frame = request.data
+        latest_frame = payload
         latest_frame_time = time.time()
         frame_generation += 1
         esp32_connected = True
 
-        if client_epoch == server_epoch:
+        if client_epoch >= server_epoch:
+            server_epoch = client_epoch
             event_recorded = check_and_record_event(ts, tn)
-            current_data.update({"cs": cs, "cn": cn, "ts": ts, "tn": tn})
+            current_data.update({"cs": cs, "cn": cn, "ts": ts, "tn": tn, "epoch": server_epoch})
             if event_recorded:
                 save_server_state()
             should_reset = False
@@ -1775,15 +1901,21 @@ def snapshot():
     if SERVER_AUTH_TOKEN and not is_request_authenticated():
         return jsonify({"error": "Unauthorized"}), 401
     with data_lock:
-        if latest_frame is not None:
-            return Response(latest_frame, mimetype='image/jpeg')
-        return Response(PLACEHOLDER_FRAME, mimetype='image/jpeg')
+        frame_bytes = latest_frame if latest_frame is not None else PLACEHOLDER_FRAME
+    resp = Response(frame_bytes, mimetype='image/jpeg')
+    resp.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
+    resp.headers["Pragma"] = "no-cache"
+    return resp
 
 @app.route('/video_feed')
 def video_feed():
     if SERVER_AUTH_TOKEN and not is_request_authenticated():
         return Response("Unauthorized", status=401)
-    return Response(generate_mjpeg_stream(), mimetype='multipart/x-mixed-replace; boundary=frame')
+    resp = Response(generate_mjpeg_stream(), mimetype='multipart/x-mixed-replace; boundary=frame')
+    resp.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
+    resp.headers["Pragma"] = "no-cache"
+    resp.headers["X-Accel-Buffering"] = "no"
+    return resp
 
 @app.route('/status')
 def status():
@@ -1826,14 +1958,17 @@ def health():
             "ai_time_ms": current_data.get("ai_time_ms", 0),
             "connected": esp32_connected,
             "fps": current_data.get("fps", 0.0),
-            "frame_generation": frame_generation
+            "frame_generation": frame_generation,
+            "auth_required": bool(SERVER_AUTH_TOKEN)
         }), status_code
 
 @app.route('/reset', methods=['POST', 'GET'])
 @require_auth
 def reset():
-    """Reset bộ đếm và lưu tổng kết phiên vào session_history bền vững (hỗ trợ cả POST và GET)"""
+    """Reset bộ đếm và lưu tổng kết phiên vào session_history bền vững (ưu tiên POST, chặn cross-site GET CSRF)"""
     global server_epoch, current_data
+    if request.method == 'GET' and request.headers.get("Sec-Fetch-Site", "").lower() == "cross-site":
+        return jsonify({"error": "Forbidden", "message": "Cross-site GET /reset is blocked (use POST)"}), 403
     with frame_cond:
         record_current_session_to_history()
         server_epoch += 1
@@ -1958,9 +2093,12 @@ def export_csv():
     )
 
 if __name__ == '__main__':
-    # 1. Khởi chạy luồng UDP Auto-Discovery (Port 5002)
-    udp_thread = threading.Thread(target=udp_discovery_worker, daemon=True)
-    udp_thread.start()
+    # 1. Chỉ khởi chạy luồng UDP Auto-Discovery (Port 5002) khi mở cổng TCP ra mạng LAN
+    if is_tcp_on_lan:
+        udp_thread = threading.Thread(target=udp_discovery_worker, daemon=True)
+        udp_thread.start()
+    else:
+        print("[UDP Discovery] Tắt broadcast LAN vì TCP đang chạy nội bộ (127.0.0.1).", flush=True)
 
     # 2. Khởi chạy luồng TCP Stream chuyên dụng (Port 5001)
     tcp_thread = threading.Thread(target=tcp_stream_worker, daemon=True)
