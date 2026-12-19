@@ -891,8 +891,8 @@ void IRAM_ATTR drawRectangle(uint8_t *img_data, int img_width, int img_height,
                              int x, int y, int width, int height,
                              uint8_t r, uint8_t g, uint8_t b)
 {
-    // Đảm bảo khung hiển thị tối thiểu 16x16 px (viền 2px) để tách rõ các con vít đặt song song liên tiếp trên 320x320
-    const int min_box = 16;
+    // Đảm bảo khung hiển thị tối thiểu 12x12 px (viền 2px) để tách rõ cả các con vít đặt chụm sát nhau trên 320x320
+    const int min_box = 12;
     if (width < min_box)
     {
         x -= (min_box - width) / 2;
@@ -1248,9 +1248,10 @@ static int IRAM_ATTR raw_feature_get_data(size_t offset, size_t length, float *o
     return 0;
 }
 
-// ----- GỘP CỤM BỊ TÁCH TRÊN CÙNG 1 VẬT THỂ (INTRA-FRAME BOX MERGE, BẢO TOÀN VÍT SONG SONG) -----
-// Ngăn FOMO 64x64 tách thân 1 chiếc vít thành 2 hộp khi bị chói sáng/bóng ren cách 1-2 ô lưới (5-10px),
-// nhưng vẫn tách chính xác các chiếc vít đặt song song sát nhau (~22-30px theo phương vuông góc).
+// ----- GỘP CỤM BỊ TÁCH DỌC THÂN 1 VÍT (INTRA-FRAME MERGE, KHÔNG GỘP NHẦM VÍT CHỤM SÁT) -----
+// Chỉ gộp 2 cụm cùng lớp khi chúng là mảnh nối tiếp dọc trục thân 1 chiếc vít bị ngắt bởi chói đèn
+// (cùng hàng/cột với độ dày sau gộp <= 16px) hoặc trùng tâm hoàn toàn (<= 9px).
+// Tuyệt đối KHÔNG gộp 2 cụm nằm song song kề nhau (để tách chính xác cả các vít đặt chụm sát ~12-15px).
 static bool shouldMergeSameClass(const Detection &a, const Detection &b)
 {
     if (a.type != b.type)
@@ -1262,21 +1263,24 @@ static bool shouldMergeSameClass(const Detection &a, const Detection &b)
     const int gap_x = max(ax1, bx1) - min(ax2, bx2);
     const int gap_y = max(ay1, by1) - min(ay2, by2);
 
-    // 1. Chồng lấn, chạm mép hoặc cách tối đa 1 ô lưới FOMO (5px trên 320x320)
-    if (gap_x <= 6 && gap_y <= 6)
-        return true;
-
     const float dx = a.x - b.x;
     const float dy = a.y - b.y;
     const float dist_sq = dx * dx + dy * dy;
 
-    // 2. Tâm quá gần nhau trong không gian 320x320 (không thể là 2 linh kiện riêng biệt)
-    const float min_sep = (a.type == 1) ? 18.0f : 15.0f;
-    if (dist_sq <= (min_sep * min_sep))
+    // 1. Trùng khít tại đúng cùng 1 vị trí (< 9px = < 1.8 ô lưới FOMO)
+    if (dist_sq <= (9.0f * 9.0f))
         return true;
 
-    // 3. Với ốc vít (thân dài): gộp cụm bị ngắt do chói đèn tối đa 2 ô lưới (<= 12px) dọc theo trục chính thân vít,
-    //    đồng thời khóa độ dày phương vuông góc sau khi gộp (<= 22px) để không bao giờ gộp nhầm 2 vít song song.
+    // 1b. Một khung nằm lọt hoặc chồng >= 50% diện tích vào khung kia (không thể là 2 vật thể tách biệt)
+    if (gap_x < 0 && gap_y < 0)
+    {
+        const int inter_area = (-gap_x) * (-gap_y);
+        const int min_area = min(a.rw * a.rh, b.rw * b.rh);
+        if (min_area > 0 && inter_area * 2 >= min_area)
+            return true;
+    }
+
+    // 2. Với ốc vít (thân dài): chỉ gộp mảnh đứt khúc nối tiếp dọc trục thân vít, giữ bề dày phương vuông góc <= 16px
     if (a.type == 1)
     {
         const int merged_w = max(ax2, bx2) - min(ax1, bx1);
@@ -1285,19 +1289,29 @@ static bool shouldMergeSameClass(const Detection &a, const Detection &b)
 
         if (big.rw > big.rh)
         {
-            if (gap_x <= 12 && gap_y <= 5 && merged_h <= 22)
+            // Thân vít nằm ngang: hai mảnh phải cùng đường ngang (Y chồng nhau) và cách nhau <= 2 ô theo X
+            if (gap_y < 0 && gap_x <= 11 && merged_h <= 16)
                 return true;
         }
         else if (big.rh > big.rw)
         {
-            if (gap_y <= 12 && gap_x <= 5 && merged_w <= 22)
+            // Thân vít nằm dọc: hai mảnh phải cùng đường dọc (X chồng nhau) và cách nhau <= 2 ô theo Y
+            if (gap_x < 0 && gap_y <= 11 && merged_w <= 16)
                 return true;
         }
         else
         {
-            if (gap_x <= 11 && gap_y <= 11 && dist_sq <= (22.0f * 22.0f))
+            // Mảnh vuông nhỏ nằm nối tiếp trên cùng 1 hàng hoặc 1 cột (không chồng song song)
+            if ((gap_y < 0 && gap_x <= 6 && merged_h <= 15) ||
+                (gap_x < 0 && gap_y <= 6 && merged_w <= 15))
                 return true;
         }
+    }
+    else
+    {
+        // Đai ốc / tán: chỉ gộp khi 2 hộp thực sự chồng lên nhau
+        if (gap_x < 0 && gap_y < 0)
+            return true;
     }
 
     return false;

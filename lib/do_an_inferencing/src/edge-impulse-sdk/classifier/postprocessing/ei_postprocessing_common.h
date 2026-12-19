@@ -42,6 +42,7 @@
 #include "edge-impulse-sdk/classifier/ei_classifier_types.h"
 #include "edge-impulse-sdk/classifier/ei_nms.h"
 #include "edge-impulse-sdk/dsp/ei_vector.h"
+#include <cmath>
 #include <string>
 
 #ifdef EI_HAS_PADDLEOCR_DETECTOR
@@ -547,6 +548,222 @@ __attribute__((unused)) static EI_IMPULSE_ERROR process_fomo_f32(ei_impulse_hand
 #endif
 }
 
+__attribute__((unused)) static void fomo_i8_comp_pca(
+    const std::vector<uint16_t> &pts,
+    size_t grid_w,
+    float &out_minor_std,
+    float &out_ux,
+    float &out_uy)
+{
+    if (pts.size() < 4) {
+        out_minor_std = 0.0f;
+        out_ux = 0.0f;
+        out_uy = 1.0f;
+        return;
+    }
+    const float inv_n = 1.0f / static_cast<float>(pts.size());
+    float mx = 0.0f, my = 0.0f;
+    for (size_t i = 0; i < pts.size(); i++) {
+        mx += static_cast<float>(pts[i] % grid_w);
+        my += static_cast<float>(pts[i] / grid_w);
+    }
+    mx *= inv_n;
+    my *= inv_n;
+
+    float vxx = 0.0f, vyy = 0.0f, vxy = 0.0f;
+    for (size_t i = 0; i < pts.size(); i++) {
+        float dx = static_cast<float>(pts[i] % grid_w) - mx;
+        float dy = static_cast<float>(pts[i] / grid_w) - my;
+        vxx += dx * dx;
+        vyy += dy * dy;
+        vxy += dx * dy;
+    }
+    vxx *= inv_n;
+    vyy *= inv_n;
+    vxy *= inv_n;
+
+    float tr = vxx + vyy;
+    float det = vxx * vyy - vxy * vxy;
+    float disc_sq = tr * tr - 4.0f * det;
+    float disc = (disc_sq > 0.0f) ? sqrtf(disc_sq) : 0.0f;
+    float lmin = 0.5f * (tr - disc);
+    if (lmin < 0.0f) lmin = 0.0f;
+    out_minor_std = sqrtf(lmin);
+
+    float ux = 0.0f, uy = 1.0f;
+    if (fabsf(vxy) > 1e-6f) {
+        ux = vxy;
+        uy = lmin - vxx;
+    } else if (vxx <= vyy) {
+        ux = 1.0f;
+        uy = 0.0f;
+    } else {
+        ux = 0.0f;
+        uy = 1.0f;
+    }
+    float norm = sqrtf(ux * ux + uy * uy);
+    if (norm > 1e-6f) {
+        ux /= norm;
+        uy /= norm;
+    }
+    out_ux = ux;
+    out_uy = uy;
+}
+
+__attribute__((unused)) static void fomo_i8_split_component(
+    const int8_t *buf,
+    size_t grid_w,
+    size_t grid_h,
+    size_t num_classes,
+    size_t cls,
+    bool is_screw,
+    int32_t zp,
+    float inv_scale,
+    float base_prob,
+    int depth,
+    const std::vector<uint16_t> &pts,
+    uint8_t *cell_flags,
+    uint16_t *bfs_q,
+    std::vector<std::vector<uint16_t>> &out_parts)
+{
+    auto prob_to_i8 = [&](float p) -> int8_t {
+        int32_t v = static_cast<int32_t>(ceilf(p * inv_scale - 1e-6f)) + zp;
+        if (v < -128) v = -128;
+        if (v > 127) v = 127;
+        return static_cast<int8_t>(v);
+    };
+
+    float minor_std = 0.0f, ux = 0.0f, uy = 1.0f;
+    fomo_i8_comp_pca(pts, grid_w, minor_std, ux, uy);
+
+    int8_t peak_i8 = -128;
+    for (size_t i = 0; i < pts.size(); i++) {
+        int8_t v = buf[static_cast<size_t>(pts[i]) * num_classes + cls];
+        if (v > peak_i8) peak_i8 = v;
+    }
+    const float peak_prob = static_cast<float>(static_cast<int32_t>(peak_i8) - zp) / inv_scale;
+
+    const size_t min_cells = is_screw ? 16 : 12;
+    const float min_mstd = is_screw ? 0.80f : 0.65f;
+    if (depth >= 3 || pts.size() < min_cells || minor_std < min_mstd) {
+        out_parts.push_back(pts);
+        return;
+    }
+
+    static const float kSteps[] = { 0.04f, 0.06f, 0.08f, 0.10f, 0.12f, 0.15f, 0.18f, 0.22f, 0.26f };
+    for (size_t si = 0; si < sizeof(kSteps) / sizeof(kSteps[0]); si++) {
+        const float th_prob = base_prob + kSteps[si];
+        if (th_prob > peak_prob - 0.04f) {
+            break;
+        }
+        const int8_t th_i8 = prob_to_i8(th_prob);
+        const int8_t lone_i8 = prob_to_i8((th_prob > 0.62f) ? th_prob : 0.62f);
+
+        // Mark cells >= th_i8 inside this component (bit 1 = active, bit 2 = visited)
+        for (size_t i = 0; i < pts.size(); i++) {
+            uint16_t idx = pts[i];
+            int8_t v = buf[static_cast<size_t>(idx) * num_classes + cls];
+            cell_flags[idx] = (v >= th_i8) ? 1 : 0;
+        }
+
+        std::vector<std::vector<uint16_t>> valid;
+        for (size_t i = 0; i < pts.size(); i++) {
+            uint16_t start_idx = pts[i];
+            if (cell_flags[start_idx] != 1) continue;
+
+            size_t q_head = 0, q_tail = 0;
+            cell_flags[start_idx] = 3;
+            bfs_q[q_tail++] = start_idx;
+
+            std::vector<uint16_t> comp;
+            int8_t comp_peak = -128;
+            while (q_head < q_tail) {
+                uint16_t cur = bfs_q[q_head++];
+                comp.push_back(cur);
+                int8_t cv = buf[static_cast<size_t>(cur) * num_classes + cls];
+                if (cv > comp_peak) comp_peak = cv;
+
+                int cx = static_cast<int>(cur % grid_w);
+                int cy = static_cast<int>(cur / grid_w);
+                for (int dy = -1; dy <= 1; dy++) {
+                    int ny = cy + dy;
+                    if (ny < 0 || ny >= static_cast<int>(grid_h)) continue;
+                    size_t row_off = static_cast<size_t>(ny) * grid_w;
+                    for (int dx = -1; dx <= 1; dx++) {
+                        if (dx == 0 && dy == 0) continue;
+                        int nx = cx + dx;
+                        if (nx < 0 || nx >= static_cast<int>(grid_w)) continue;
+                        uint16_t nidx = static_cast<uint16_t>(row_off + static_cast<size_t>(nx));
+                        if (cell_flags[nidx] == 1) {
+                            cell_flags[nidx] = 3;
+                            bfs_q[q_tail++] = nidx;
+                        }
+                    }
+                }
+            }
+
+            if (comp.size() >= 2 || comp_peak >= lone_i8) {
+                valid.push_back(std::move(comp));
+            }
+        }
+
+        // Clear flags before any recursive call
+        for (size_t i = 0; i < pts.size(); i++) {
+            cell_flags[pts[i]] = 0;
+        }
+
+        if (valid.size() >= 2) {
+            // Verify split separates distinct touching objects (not 1 screw fractured along its shaft)
+            std::vector<float> cx_list(valid.size(), 0.0f);
+            std::vector<float> cy_list(valid.size(), 0.0f);
+            for (size_t k = 0; k < valid.size(); k++) {
+                float sx = 0.0f, sy = 0.0f;
+                for (size_t m = 0; m < valid[k].size(); m++) {
+                    sx += static_cast<float>(valid[k][m] % grid_w);
+                    sy += static_cast<float>(valid[k][m] / grid_w);
+                }
+                cx_list[k] = sx / static_cast<float>(valid[k].size());
+                cy_list[k] = sy / static_cast<float>(valid[k].size());
+            }
+
+            bool has_valid_sep = false;
+            for (size_t a = 0; a < valid.size() && !has_valid_sep; a++) {
+                for (size_t b = a + 1; b < valid.size(); b++) {
+                    float dx = cx_list[b] - cx_list[a];
+                    float dy = cy_list[b] - cy_list[a];
+                    float perp = fabsf(dx * ux + dy * uy);
+                    float dist_sq = dx * dx + dy * dy;
+                    if (is_screw) {
+                        if (perp >= 1.25f || (minor_std >= 1.15f && dist_sq >= 4.0f)) {
+                            has_valid_sep = true;
+                            break;
+                        }
+                    } else {
+                        if (dist_sq >= 4.0f) {
+                            has_valid_sep = true;
+                            break;
+                        }
+                    }
+                }
+            }
+
+            if (!has_valid_sep) {
+                continue;
+            }
+
+            for (size_t k = 0; k < valid.size(); k++) {
+                fomo_i8_split_component(
+                    buf, grid_w, grid_h, num_classes, cls, is_screw,
+                    zp, inv_scale, th_prob, depth + 1, valid[k],
+                    cell_flags, bfs_q, out_parts);
+            }
+            return;
+        }
+    }
+
+    out_parts.push_back(pts);
+}
+
 __attribute__((unused)) static EI_IMPULSE_ERROR process_fomo_i8(ei_impulse_handle_t *handle,
                                                                     uint32_t block_index,
                                                                     uint32_t input_block_id,
@@ -557,31 +774,166 @@ __attribute__((unused)) static EI_IMPULSE_ERROR process_fomo_i8(ei_impulse_handl
     const ei_impulse_t *impulse = handle->impulse;
     const ei_fill_result_fomo_i8_config_t *config = (ei_fill_result_fomo_i8_config_t*)config_ptr;
 
-    std::vector<ei_classifier_cube_t*> cubes;
-
-    int out_width_factor = impulse->input_width / config->out_width;
-
-    ei::matrix_i8_t* raw_output_mtx = NULL;
-    bool find_mtx_res = find_mtx_by_idx(result->_raw_outputs, &raw_output_mtx, input_block_id, impulse->output_tensors_size);
-    if (!find_mtx_res) {
+    const size_t grid_w = static_cast<size_t>(config->out_width);
+    const size_t grid_h = static_cast<size_t>(config->out_height);
+    const size_t num_classes = static_cast<size_t>(impulse->label_count) + 1;
+    if (grid_w == 0 || grid_h == 0 || num_classes < 2 || config->scale <= 0.0f) {
         return EI_IMPULSE_OUTPUT_TENSOR_NULL;
     }
 
-    for (size_t y = 0; y < config->out_width; y++) {
-        for (size_t x = 0; x < config->out_height; x++) {
-            size_t loc = ((y * config->out_height) + x) * (impulse->label_count + 1);
+    const uint32_t out_width_factor = static_cast<uint32_t>(impulse->input_width / config->out_width);
+    const uint32_t out_height_factor = static_cast<uint32_t>(impulse->input_height / config->out_height);
 
-            for (size_t ix = 1; ix < (size_t)impulse->label_count + 1; ix++) {
-                int8_t v = raw_output_mtx->buffer[loc+ix];
+    ei::matrix_i8_t* raw_output_mtx = NULL;
+    bool find_mtx_res = find_mtx_by_idx(result->_raw_outputs, &raw_output_mtx, input_block_id, impulse->output_tensors_size);
+    if (!find_mtx_res || !raw_output_mtx || !raw_output_mtx->buffer) {
+        return EI_IMPULSE_OUTPUT_TENSOR_NULL;
+    }
+
+    const size_t grid_cells = grid_w * grid_h;
+    if (grid_cells <= 4096) {
+        // PCA-guided recursive adaptive-threshold splitting for touching objects (e.g. bundled screws/nuts)
+        static uint8_t s_base_mask[4096];
+        static uint8_t s_sub_flags[4096];
+        static uint16_t s_bfs_q[4096];
+        static std::vector<ei_impulse_result_bounding_box_t> results;
+        results.clear();
+
+        const int8_t *buf = raw_output_mtx->buffer;
+        const int32_t zp = static_cast<int32_t>(config->zero_point);
+        const float inv_scale = 1.0f / config->scale;
+        auto prob_to_i8 = [&](float p) -> int8_t {
+            int32_t v = static_cast<int32_t>(ceilf(p * inv_scale - 1e-6f)) + zp;
+            if (v < -128) v = -128;
+            if (v > 127) v = 127;
+            return static_cast<int8_t>(v);
+        };
+
+        const int8_t thresh_i8 = prob_to_i8(config->threshold);
+        const int8_t lone_peak_i8 = prob_to_i8((config->threshold + 0.12f < 0.90f) ? (config->threshold + 0.12f) : config->threshold);
+        memset(s_sub_flags, 0, grid_cells);
+
+        for (size_t cls = 1; cls < num_classes; cls++) {
+            const char *label = impulse->categories[cls - 1];
+            const bool is_screw = (strcmp(label, "screw") == 0);
+
+            // Build binary mask of winning cells for class `cls`
+            for (size_t idx = 0; idx < grid_cells; idx++) {
+                const int8_t *cell = buf + idx * num_classes;
+                int8_t v = cell[cls];
+                uint8_t active = 0;
+                if (v >= thresh_i8 && v > cell[0]) {
+                    bool is_best = true;
+                    for (size_t oc = 1; oc < num_classes; oc++) {
+                        if (oc != cls && cell[oc] > v) {
+                            is_best = false;
+                            break;
+                        }
+                    }
+                    if (is_best) active = 1;
+                }
+                s_base_mask[idx] = active;
+            }
+
+            // 8-connected components at base threshold
+            for (size_t start_idx = 0; start_idx < grid_cells; start_idx++) {
+                if (s_base_mask[start_idx] != 1) continue;
+
+                size_t q_head = 0, q_tail = 0;
+                s_base_mask[start_idx] = 2;
+                s_bfs_q[q_tail++] = static_cast<uint16_t>(start_idx);
+
+                std::vector<uint16_t> comp;
+                int8_t comp_peak = -128;
+                while (q_head < q_tail) {
+                    uint16_t cur = s_bfs_q[q_head++];
+                    comp.push_back(cur);
+                    int8_t cv = buf[static_cast<size_t>(cur) * num_classes + cls];
+                    if (cv > comp_peak) comp_peak = cv;
+
+                    int cx = static_cast<int>(cur % grid_w);
+                    int cy = static_cast<int>(cur / grid_w);
+                    for (int dy = -1; dy <= 1; dy++) {
+                        int ny = cy + dy;
+                        if (ny < 0 || ny >= static_cast<int>(grid_h)) continue;
+                        size_t row_off = static_cast<size_t>(ny) * grid_w;
+                        for (int dx = -1; dx <= 1; dx++) {
+                            if (dx == 0 && dy == 0) continue;
+                            int nx = cx + dx;
+                            if (nx < 0 || nx >= static_cast<int>(grid_w)) continue;
+                            uint16_t nidx = static_cast<uint16_t>(row_off + static_cast<size_t>(nx));
+                            if (s_base_mask[nidx] == 1) {
+                                s_base_mask[nidx] = 2;
+                                s_bfs_q[q_tail++] = nidx;
+                            }
+                        }
+                    }
+                }
+
+                // Filter isolated weak 1-cell border specks (e.g. glare edge dots)
+                if (comp.size() == 1 && comp_peak < lone_peak_i8) {
+                    continue;
+                }
+
+                std::vector<std::vector<uint16_t>> parts;
+                fomo_i8_split_component(
+                    buf, grid_w, grid_h, num_classes, cls, is_screw,
+                    zp, inv_scale, config->threshold, 0, comp,
+                    s_sub_flags, s_bfs_q, parts);
+
+                for (size_t pi = 0; pi < parts.size(); pi++) {
+                    const auto &p = parts[pi];
+                    if (p.empty()) continue;
+                    uint32_t min_x = grid_w, max_x = 0, min_y = grid_h, max_y = 0;
+                    int8_t pk = -128;
+                    for (size_t k = 0; k < p.size(); k++) {
+                        uint32_t px = static_cast<uint32_t>(p[k] % grid_w);
+                        uint32_t py = static_cast<uint32_t>(p[k] / grid_w);
+                        if (px < min_x) min_x = px;
+                        if (px > max_x) max_x = px;
+                        if (py < min_y) min_y = py;
+                        if (py > max_y) max_y = py;
+                        int8_t pv = buf[static_cast<size_t>(p[k]) * num_classes + cls];
+                        if (pv > pk) pk = pv;
+                    }
+                    ei_impulse_result_bounding_box_t bb;
+                    bb.label = label;
+                    bb.x = min_x * out_width_factor;
+                    bb.y = min_y * out_height_factor;
+                    bb.width = (max_x - min_x + 1) * out_width_factor;
+                    bb.height = (max_y - min_y + 1) * out_height_factor;
+                    bb.value = static_cast<float>(static_cast<int32_t>(pk) - zp) * config->scale;
+                    results.push_back(bb);
+                }
+            }
+        }
+
+        const uint32_t added_boxes_count = static_cast<uint32_t>(results.size());
+        if (added_boxes_count < config->object_detection_count) {
+            results.resize(config->object_detection_count);
+            for (size_t ix = added_boxes_count; ix < config->object_detection_count; ix++) {
+                results[ix].label = nullptr;
+                results[ix].value = 0.0f;
+            }
+        }
+        result->bounding_boxes = results.data();
+        result->bounding_boxes_count = added_boxes_count;
+        return EI_IMPULSE_OK;
+    }
+
+    // Fallback for grids > 64x64
+    std::vector<ei_classifier_cube_t*> cubes;
+    for (size_t y = 0; y < grid_h; y++) {
+        for (size_t x = 0; x < grid_w; x++) {
+            size_t loc = ((y * grid_w) + x) * num_classes;
+            for (size_t ix = 1; ix < num_classes; ix++) {
+                int8_t v = raw_output_mtx->buffer[loc + ix];
                 float vf = static_cast<float>(v - config->zero_point) * config->scale;
-
                 ei_handle_cube(&cubes, x, y, vf, impulse->categories[ix - 1], config->threshold);
             }
         }
     }
-
     process_cubes(result, &cubes, out_width_factor, config->object_detection_count);
-
     return EI_IMPULSE_OK;
 #else
     return EI_IMPULSE_LAST_LAYER_NOT_AVAILABLE;
