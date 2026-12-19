@@ -159,6 +159,23 @@ __attribute__((unused)) static void process_cubes(ei_impulse_result_t *result, s
         bbs.push_back(sc);
     }
 
+    // Iterative transitive merge: if expanding cube i caused it to touch/overlap cube j, merge until fixed point
+    bool merged_any = true;
+    while (merged_any) {
+        merged_any = false;
+        for (size_t i = 0; i < bbs.size(); i++) {
+            for (size_t j = i + 1; j < bbs.size(); ) {
+                if (strcmp(bbs[i]->label, bbs[j]->label) == 0 &&
+                    ei_cube_check_overlap(bbs[i], bbs[j]->x, bbs[j]->y, bbs[j]->width, bbs[j]->height, bbs[j]->confidence)) {
+                    bbs.erase(bbs.begin() + j);
+                    merged_any = true;
+                } else {
+                    j++;
+                }
+            }
+        }
+    }
+
     // Emit bounding boxes AFTER all overlapping cubes have been merged into bbs
     for (auto c : bbs) {
         ei_impulse_result_bounding_box_t tmp = {

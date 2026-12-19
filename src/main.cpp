@@ -1248,6 +1248,97 @@ static int IRAM_ATTR raw_feature_get_data(size_t offset, size_t length, float *o
     return 0;
 }
 
+// ----- GỘP CỤM BỊ TÁCH TRÊN CÙNG 1 VẬT THỂ (INTRA-FRAME BOX MERGE, BẢO TOÀN VÍT SONG SONG) -----
+// Ngăn FOMO 64x64 tách thân 1 chiếc vít thành 2 hộp khi bị chói sáng/bóng ren cách 1-2 ô lưới (5-10px),
+// nhưng vẫn tách chính xác các chiếc vít đặt song song sát nhau (~22-30px theo phương vuông góc).
+static bool shouldMergeSameClass(const Detection &a, const Detection &b)
+{
+    if (a.type != b.type)
+        return false;
+
+    const int ax1 = a.rx, ay1 = a.ry, ax2 = a.rx + a.rw, ay2 = a.ry + a.rh;
+    const int bx1 = b.rx, by1 = b.ry, bx2 = b.rx + b.rw, by2 = b.ry + b.rh;
+
+    const int gap_x = max(ax1, bx1) - min(ax2, bx2);
+    const int gap_y = max(ay1, by1) - min(ay2, by2);
+
+    // 1. Chồng lấn, chạm mép hoặc cách tối đa 1 ô lưới FOMO (5px trên 320x320)
+    if (gap_x <= 6 && gap_y <= 6)
+        return true;
+
+    const float dx = a.x - b.x;
+    const float dy = a.y - b.y;
+    const float dist_sq = dx * dx + dy * dy;
+
+    // 2. Tâm quá gần nhau trong không gian 320x320 (không thể là 2 linh kiện riêng biệt)
+    const float min_sep = (a.type == 1) ? 18.0f : 15.0f;
+    if (dist_sq <= (min_sep * min_sep))
+        return true;
+
+    // 3. Với ốc vít (thân dài): gộp cụm bị ngắt do chói đèn tối đa 2 ô lưới (<= 12px) dọc theo trục chính thân vít,
+    //    đồng thời khóa độ dày phương vuông góc sau khi gộp (<= 22px) để không bao giờ gộp nhầm 2 vít song song.
+    if (a.type == 1)
+    {
+        const int merged_w = max(ax2, bx2) - min(ax1, bx1);
+        const int merged_h = max(ay2, by2) - min(ay1, by1);
+        const Detection &big = (a.rw * a.rh >= b.rw * b.rh) ? a : b;
+
+        if (big.rw > big.rh)
+        {
+            if (gap_x <= 12 && gap_y <= 5 && merged_h <= 22)
+                return true;
+        }
+        else if (big.rh > big.rw)
+        {
+            if (gap_y <= 12 && gap_x <= 5 && merged_w <= 22)
+                return true;
+        }
+        else
+        {
+            if (gap_x <= 11 && gap_y <= 11 && dist_sq <= (22.0f * 22.0f))
+                return true;
+        }
+    }
+
+    return false;
+}
+
+static void mergeSplitDetections(Detection *dets, int &det_cnt)
+{
+    bool merged_any = true;
+    while (merged_any && det_cnt > 1)
+    {
+        merged_any = false;
+        for (int i = 0; i < det_cnt; i++)
+        {
+            for (int j = i + 1; j < det_cnt; )
+            {
+                if (shouldMergeSameClass(dets[i], dets[j]))
+                {
+                    int nx1 = min(dets[i].rx, dets[j].rx);
+                    int ny1 = min(dets[i].ry, dets[j].ry);
+                    int nx2 = max(dets[i].rx + dets[i].rw, dets[j].rx + dets[j].rw);
+                    int ny2 = max(dets[i].ry + dets[i].rh, dets[j].ry + dets[j].rh);
+
+                    dets[i].rx = nx1;
+                    dets[i].ry = ny1;
+                    dets[i].rw = nx2 - nx1;
+                    dets[i].rh = ny2 - ny1;
+                    dets[i].x = nx1 + dets[i].rw * 0.5f;
+                    dets[i].y = ny1 + dets[i].rh * 0.5f;
+
+                    dets[j] = dets[--det_cnt];
+                    merged_any = true;
+                }
+                else
+                {
+                    j++;
+                }
+            }
+        }
+    }
+}
+
 // ----- TASK AI WORKER BẤT ĐỒNG BỘ (ĐỘC QUYỀN 100% CORE 1, Priority 2) -----
 
 void ai_worker_task(void *pvParameters)
@@ -1333,6 +1424,7 @@ void ai_worker_task(void *pvParameters)
                         det_cnt++;
                     }
                 }
+                mergeSplitDetections(temp_dets, det_cnt);
 #endif
 
                 if (xSemaphoreTake(xAiMutex, pdMS_TO_TICKS(10)) == pdTRUE)
