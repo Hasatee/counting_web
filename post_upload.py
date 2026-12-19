@@ -156,10 +156,13 @@ def after_upload(source, target, env):
 
     LOG_FILE.parent.mkdir(parents=True, exist_ok=True)
     flags = 0
+    breakaway_flags = 0
     if os.name == "nt":
+        CREATE_BREAKAWAY_FROM_JOB = 0x01000000
         flags = (subprocess.DETACHED_PROCESS |
                  subprocess.CREATE_NEW_PROCESS_GROUP |
                  subprocess.CREATE_NO_WINDOW)
+        breakaway_flags = flags | CREATE_BREAKAWAY_FROM_JOB
 
     python_bin = "D:\\python\\python.exe" if Path("D:/python/python.exe").exists() else sys.executable
     print(f"[Post-Upload] Khoi dong Server: {python_bin} {SERVER_FILE.name}")
@@ -170,15 +173,26 @@ def after_upload(source, target, env):
 
     try:
         with LOG_FILE.open("ab") as log_file:
-            process = subprocess.Popen(
-                [python_bin, "-u", str(SERVER_FILE)],
+            popen_kwargs = dict(
                 cwd=str(PROJECT_DIR),
                 env=server_env,
                 stdin=subprocess.DEVNULL,
                 stdout=log_file,
                 stderr=subprocess.STDOUT,
-                creationflags=flags,
+                close_fds=True,
             )
+            try:
+                process = subprocess.Popen(
+                    [python_bin, "-u", str(SERVER_FILE)],
+                    creationflags=breakaway_flags if os.name == "nt" else 0,
+                    **popen_kwargs,
+                )
+            except OSError:
+                process = subprocess.Popen(
+                    [python_bin, "-u", str(SERVER_FILE)],
+                    creationflags=flags,
+                    **popen_kwargs,
+                )
     except Exception as exc:
         print(f"[Post-Upload] Khong the khoi chay server: {exc}")
         open_dashboard()

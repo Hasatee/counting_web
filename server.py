@@ -1060,6 +1060,13 @@ INDEX_HTML = """
         // Khởi tạo nguồn luồng camera kèm token ngay từ lần tải đầu tiên
         camImg.src = getFeedUrl();
 
+        // Giải phóng kết nối MJPEG ngay khi reload/đóng tab để trình duyệt không bị nghẽn socket
+        window.addEventListener('beforeunload', () => {
+            camImg.onload = null;
+            camImg.onerror = null;
+            camImg.removeAttribute('src');
+        });
+
         // Chuyển đổi chế độ hiển thị Chuẩn gốc 320x320 (1:1) / Phóng to HD (440x440)
         function setRenderMode(mode) {
             const imgContainer = document.getElementById('img_container');
