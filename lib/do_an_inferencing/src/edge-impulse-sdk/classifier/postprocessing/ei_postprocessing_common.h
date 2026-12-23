@@ -643,8 +643,8 @@ __attribute__((unused)) static void fomo_i8_split_component(
     }
     const float peak_prob = static_cast<float>(static_cast<int32_t>(peak_i8) - zp) / inv_scale;
 
-    const size_t min_cells = is_screw ? 16 : 12;
-    const float min_mstd = is_screw ? 0.80f : 0.65f;
+    const size_t min_cells = is_screw ? 16 : 36;
+    const float min_mstd = is_screw ? 0.80f : 1.15f;
     if (depth >= 3 || pts.size() < min_cells || minor_std < min_mstd) {
         out_parts.push_back(pts);
         return;
@@ -739,7 +739,9 @@ __attribute__((unused)) static void fomo_i8_split_component(
                             break;
                         }
                     } else {
-                        if (dist_sq >= 4.0f) {
+                        // A single hex nut is ~7-9 cells wide on 64x64 with a central hole;
+                        // require >= 4.8 cells (>= 24px on 320x320) separation so 1 nut ring is never split into 2.
+                        if (dist_sq >= 23.04f) {
                             has_valid_sep = true;
                             break;
                         }

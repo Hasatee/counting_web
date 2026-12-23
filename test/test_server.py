@@ -972,6 +972,20 @@ class TestServerEndpoints(unittest.TestCase):
         self.assertIn("128x128 Grayscale", desc)
         self.assertIn("64x64", desc)
 
+    def test_health_and_status_expose_tcp_lan_readiness(self):
+        """Endpoint /health và /status phải báo tcp_bind_host và tcp_lan_ready để post_upload.py phát hiện server chạy 127.0.0.1."""
+        health = self.client.get("/health").get_json()
+        status = self.client.get("/status").get_json()
+        for payload in (health, status):
+            self.assertIn("tcp_bind_host", payload)
+            self.assertIn("tcp_lan_ready", payload)
+            self.assertEqual(payload["tcp_bind_host"], server.TCP_BIND_HOST)
+            self.assertEqual(payload["tcp_lan_ready"], bool(server.tcp_server_ready and server.is_tcp_on_lan))
+
+        # Kiểm tra post_upload.py bắt buộc tcp_lan_ready == True trước khi coi server là sẵn sàng
+        post_upload_src = (PROJECT_ROOT / "post_upload.py").read_text(encoding="utf-8")
+        self.assertIn('status.get("tcp_lan_ready") is True', post_upload_src)
+
 
 if __name__ == "__main__":
     unittest.main()

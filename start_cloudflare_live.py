@@ -163,10 +163,18 @@ def main() -> int:
         connected = local_health.get("connected", False)
         fps = local_health.get("fps", 0)
         auth_req = local_health.get("auth_required", False)
+        tcp_lan_ready = local_health.get("tcp_lan_ready", True)
+        tcp_bind_host = local_health.get("tcp_bind_host", "?")
         print(
-            f"[Local Server] OK! ESP32-S3 connected={connected}, FPS={fps}, TCP={local_health.get('tcp_port')}, Auth={auth_req}",
+            f"[Local Server] OK! ESP32-S3 connected={connected}, FPS={fps}, TCP={tcp_bind_host}:{local_health.get('tcp_port')}, Auth={auth_req}",
             flush=True,
         )
+        if tcp_lan_ready is False:
+            print(
+                "[CANH BAO KET NOI] server.py dang chi mo cong TCP 5001 tren 127.0.0.1 (noi bo)!\n"
+                "                   ESP32-S3 qua Wi-Fi/Hotspot se KHONG THE ket noi. Hay dong server cu va chay run_server.bat!",
+                flush=True,
+            )
         if not auth_req:
             print(
                 "[CANH BAO BAO MAT] server.py hien KHONG bat SERVER_AUTH_TOKEN!\n"

@@ -1377,15 +1377,22 @@ static bool shouldMergeSameClass(const Detection &a, const Detection &b)
     }
     else
     {
-        // Đai ốc / tán: chỉ gộp khi 2 hộp thực sự chồng lên nhau
-        if (gap_x < 0 && gap_y < 0)
+        // Đai ốc / tán (đường kính ~38-46px trên 320x320):
+        // Hai mảnh sinh ra từ cùng 1 đai ốc (lỗ tâm + vành dưới bị chia bởi đốm đèn chói) cách nhau <= 26px
+        // hoặc nằm sát trong kích thước 1 đai ốc (<= 46x46px) -> gộp lại thành 1.
+        // Hai đai ốc thật đặt chạm cạnh nhau có tâm cách nhau ~38-44px và tổng rộng >= 75px -> không bao giờ gộp nhầm.
+        const int merged_w = max(ax2, bx2) - min(ax1, bx1);
+        const int merged_h = max(ay2, by2) - min(ay1, by1);
+        if (dist_sq <= (26.0f * 26.0f))
+            return true;
+        if (gap_x <= 8 && gap_y <= 8 && merged_w <= 46 && merged_h <= 46)
             return true;
     }
 
     return false;
 }
 
-static void mergeSplitDetections(Detection *dets, int &det_cnt)
+static void mergeSplitDetections(Detection *dets, int &det_cnt, uint8_t filter_type = 0)
 {
     bool merged_any = true;
     while (merged_any && det_cnt > 1)
@@ -1393,6 +1400,8 @@ static void mergeSplitDetections(Detection *dets, int &det_cnt)
         merged_any = false;
         for (int i = 0; i < det_cnt; i++)
         {
+            if (filter_type != 0 && dets[i].type != filter_type)
+                continue;
             for (int j = i + 1; j < det_cnt; )
             {
                 if (shouldMergeSameClass(dets[i], dets[j]))
@@ -1564,21 +1573,454 @@ static float cosineCorr1D(const float *a, const float *b, int n)
     return (denom > 1e-3f) ? (dot / denom) : 0.0f;
 }
 
+static inline int fastDiv160(int idx)
+{
+    // Chính xác tuyệt đối cho mọi idx trong [0 .. 25599] (160x160), nhanh gấp ~8 lần phép chia nguyên
+    return (int)(((uint32_t)idx * 104858U) >> 24);
+}
+
+// Bóc tách từng thân vít cho cụm chạm nhau KHÔNG song song (hình sao/nan quạt rộng, chữ X, V, T, L, cụm lai).
+// Tái sử dụng trực tiếp g_seg_work1 (đánh dấu 1 -> 2 khi pixel đã được gán cho 1 thân vít) và 3 buffer s_profs -> 0 byte RAM thêm!
+static int peelNonParallelScrews(const uint16_t *pts, int area, float mx, float my,
+                                 const uint8_t *diff160, uint8_t *work1_flags,
+                                 float *buf_bin, float *buf_win, float *buf_rem_w,
+                                 Detection *out_peeled, int max_out,
+                                 float min_score = 2800.0f, int min_rem_px = 58)
+{
+    static const float COS_18[18] = {
+        1.000000f,  0.984808f,  0.939693f,  0.866025f,  0.766044f,  0.642788f,
+        0.500000f,  0.342020f,  0.173648f,  0.000000f, -0.173648f, -0.342020f,
+       -0.500000f, -0.642788f, -0.766044f, -0.866025f, -0.939693f, -0.984808f
+    };
+    static const float SIN_18[18] = {
+        0.000000f,  0.173648f,  0.342020f,  0.500000f,  0.642788f,  0.766044f,
+        0.866025f,  0.939693f,  0.984808f,  1.000000f,  0.984808f,  0.939693f,
+        0.866025f,  0.766044f,  0.642788f,  0.500000f,  0.342020f,  0.173648f
+    };
+
+    struct PeeledGeom
+    {
+        float ax, ay, px, py;
+        float cx160, cy160;
+        int deg_idx;
+        int cpx;
+        int rlen;
+        bool alive;
+    };
+
+    uint8_t occ_any[SEG_W];
+    uint16_t occ_rem_cnt[SEG_W];
+    PeeledGeom raw_peeled[12];
+    int raw_peel_cnt = 0;
+
+    for (int iter = 0; iter < 12 && raw_peel_cnt < 12; iter++)
+    {
+        int total_rem = 0;
+        for (int k = 0; k < area; k++)
+        {
+            if (work1_flags[pts[k]] == 1)
+                total_rem++;
+        }
+        if (total_rem < min_rem_px)
+            break;
+
+        float best_score = 0.0f;
+        int best_ang = -1;
+        float best_u0 = 0.0f;
+        float best_vs = 0.0f;
+        float best_ve = 0.0f;
+        int best_rlen = 0;
+
+        for (int ang = 0; ang < 18; ang++)
+        {
+            const float ax = COS_18[ang];
+            const float ay = SIN_18[ang];
+            const float px = -ay;
+            const float py = ax;
+
+            float u_min = 1e9f, u_max = -1e9f;
+            for (int k = 0; k < area; k++)
+            {
+                const int idx = (int)pts[k];
+                if (work1_flags[idx] != 1)
+                    continue;
+                const int py_i = fastDiv160(idx);
+                const int px_i = idx - py_i * SEG_W;
+                const float u = ((float)px_i - mx) * px + ((float)py_i - my) * py;
+                if (u < u_min) u_min = u;
+                if (u > u_max) u_max = u;
+            }
+
+            const int nbins = (int)floorf(u_max - u_min) + 1;
+            if (nbins < 1 || nbins > SEG_W)
+                continue;
+
+            memset(buf_bin, 0, (size_t)nbins * sizeof(float));
+            for (int k = 0; k < area; k++)
+            {
+                const int idx = (int)pts[k];
+                if (work1_flags[idx] != 1)
+                    continue;
+                const int py_i = fastDiv160(idx);
+                const int px_i = idx - py_i * SEG_W;
+                const float u = ((float)px_i - mx) * px + ((float)py_i - my) * py;
+                int bi = (int)floorf(u - u_min + 0.5f);
+                if (bi < 0) bi = 0;
+                else if (bi >= nbins) bi = nbins - 1;
+                buf_bin[bi] += (float)diff160[idx];
+            }
+
+            // Cửa sổ trọng số 3 ô [0.5, 1.0, 0.5] giúp giữ tách biệt 2 thân vít ngược chiều đặt áp sát nhau (~4-4.5 ô)
+            for (int bi = 0; bi < nbins; bi++)
+            {
+                float sw = buf_bin[bi];
+                if (bi > 0) sw += 0.5f * buf_bin[bi - 1];
+                if (bi + 1 < nbins) sw += 0.5f * buf_bin[bi + 1];
+                buf_win[bi] = sw;
+            }
+
+            int top_bi[3] = {-1, -1, -1};
+            float top_w[3] = {0.0f, 0.0f, 0.0f};
+            for (int bi = 0; bi < nbins; bi++)
+            {
+                const float w = buf_win[bi];
+                if (w <= 0.0f)
+                    continue;
+                if ((bi > 0 && w < buf_win[bi - 1]) || (bi + 1 < nbins && w < buf_win[bi + 1]))
+                    continue;
+                for (int t = 0; t < 3; t++)
+                {
+                    if (w > top_w[t])
+                    {
+                        for (int s = 2; s > t; s--)
+                        {
+                            top_w[s] = top_w[s - 1];
+                            top_bi[s] = top_bi[s - 1];
+                        }
+                        top_w[t] = w;
+                        top_bi[t] = bi;
+                        break;
+                    }
+                }
+            }
+
+            for (int t = 0; t < 3; t++)
+            {
+                if (top_bi[t] < 0)
+                    break;
+                const float u0 = u_min + (float)top_bi[t];
+
+                float v_min_s = 1e9f, v_max_s = -1e9f;
+                int strip_rem = 0;
+                for (int k = 0; k < area; k++)
+                {
+                    const int idx = (int)pts[k];
+                    const int py_i = fastDiv160(idx);
+                    const int px_i = idx - py_i * SEG_W;
+                    const float dx = (float)px_i - mx;
+                    const float dy = (float)py_i - my;
+                    const float u = dx * px + dy * py;
+                    if (fabsf(u - u0) > 2.3f)
+                        continue;
+                    const float v = dx * ax + dy * ay;
+                    if (v < v_min_s) v_min_s = v;
+                    if (v > v_max_s) v_max_s = v;
+                    if (work1_flags[idx] == 1)
+                        strip_rem++;
+                }
+                if (strip_rem < min_rem_px)
+                    continue;
+
+                const int nv = (int)floorf(v_max_s - v_min_s) + 1;
+                if (nv < 18 || nv > SEG_W)
+                    continue;
+
+                memset(occ_any, 0, (size_t)nv);
+                memset(occ_rem_cnt, 0, (size_t)nv * sizeof(uint16_t));
+                memset(buf_rem_w, 0, (size_t)nv * sizeof(float));
+
+                for (int k = 0; k < area; k++)
+                {
+                    const int idx = (int)pts[k];
+                    const int py_i = fastDiv160(idx);
+                    const int px_i = idx - py_i * SEG_W;
+                    const float dx = (float)px_i - mx;
+                    const float dy = (float)py_i - my;
+                    const float u = dx * px + dy * py;
+                    if (fabsf(u - u0) > 2.3f)
+                        continue;
+                    const float v = dx * ax + dy * ay;
+                    int vbi = (int)floorf(v - v_min_s + 0.5f);
+                    if (vbi < 0) vbi = 0;
+                    else if (vbi >= nv) vbi = nv - 1;
+                    occ_any[vbi] = 1;
+                    if (work1_flags[idx] == 1)
+                    {
+                        buf_rem_w[vbi] += (float)diff160[idx];
+                        occ_rem_cnt[vbi]++;
+                    }
+                }
+
+                // Tìm đoạn liên tục dọc trục thân vít (cho phép cầu nối <= 3 ô qua giao điểm vít chéo chữ X)
+                int i = 0;
+                while (i < nv)
+                {
+                    if (occ_any[i] == 0)
+                    {
+                        i++;
+                        continue;
+                    }
+                    int rs = i, re = i, gap = 0, j = i + 1;
+                    while (j < nv)
+                    {
+                        if (occ_any[j])
+                        {
+                            re = j;
+                            gap = 0;
+                        }
+                        else
+                        {
+                            gap++;
+                            if (gap > 3)
+                                break;
+                        }
+                        j++;
+                    }
+                    i = j;
+
+                    int rlen = re - rs + 1;
+                    if (rlen < 18)
+                        continue;
+
+                    // Nếu đoạn dài > 52 ô (2 vít nối đầu đuôi) -> trượt cửa sổ 42 ô chọn đúng 1 thân vít
+                    if (rlen > 52)
+                    {
+                        float best_sub_sc = -1.0f;
+                        int best_s0 = rs;
+                        for (int s0 = rs; s0 <= re - 41; s0++)
+                        {
+                            int rb = 0, rp = 0;
+                            float rw = 0.0f;
+                            for (int b = s0; b <= s0 + 41; b++)
+                            {
+                                if (occ_rem_cnt[b] > 0)
+                                {
+                                    rb++;
+                                    rp += (int)occ_rem_cnt[b];
+                                    rw += buf_rem_w[b];
+                                }
+                            }
+                            if (rb < 14 || rp < min_rem_px)
+                                continue;
+                            const float sub_sc = rw * ((float)rb / 42.0f);
+                            if (sub_sc > best_sub_sc)
+                            {
+                                best_sub_sc = sub_sc;
+                                best_s0 = s0;
+                            }
+                        }
+                        rs = best_s0;
+                        re = best_s0 + 41;
+                        rlen = 42;
+                    }
+
+                    // Khóa hình học: bỏ qua mảnh rìa song song nằm chồng sát (< 3.5 ô theo u VÀ < 22 ô theo v) với thân vít đã bóc
+                    const float v_mid_cand = v_min_s + 0.5f * (float)(rs + re);
+                    bool too_close = false;
+                    for (int p = 0; p < raw_peel_cnt; p++)
+                    {
+                        int d_idx = abs(ang - raw_peeled[p].deg_idx);
+                        if (d_idx > 9) d_idx = 18 - d_idx;
+                        if (d_idx <= 1)
+                        {
+                            const float pdx = raw_peeled[p].cx160 - mx;
+                            const float pdy = raw_peeled[p].cy160 - my;
+                            const float u_prev = pdx * px + pdy * py;
+                            const float v_prev = pdx * ax + pdy * ay;
+                            if (fabsf(u0 - u_prev) < 3.5f && fabsf(v_mid_cand - v_prev) < 22.0f)
+                            {
+                                too_close = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (too_close)
+                        continue;
+
+                    int rem_bins = 0, rem_px = 0;
+                    float rem_w = 0.0f;
+                    for (int b = rs; b <= re; b++)
+                    {
+                        if (occ_rem_cnt[b] > 0)
+                        {
+                            rem_bins++;
+                            rem_px += (int)occ_rem_cnt[b];
+                            rem_w += buf_rem_w[b];
+                        }
+                    }
+                    if (rem_bins < 13 || rem_px < min_rem_px)
+                        continue;
+
+                    float len_fac = (float)rlen / 28.0f;
+                    if (len_fac > 1.3f) len_fac = 1.3f;
+                    const float sc = rem_w * ((float)rem_bins / (float)rlen) * len_fac;
+                    if (sc > best_score)
+                    {
+                        best_score = sc;
+                        best_ang = ang;
+                        best_u0 = u0;
+                        best_vs = v_min_s + (float)rs;
+                        best_ve = v_min_s + (float)re;
+                        best_rlen = rlen;
+                    }
+                }
+            }
+        }
+
+        if (best_ang < 0 || best_score < min_score)
+            break;
+
+        const float ax = COS_18[best_ang];
+        const float ay = SIN_18[best_ang];
+        const float px = -ay;
+        const float py = ax;
+
+        float u_sum = 0.0f, v_sum = 0.0f;
+        int mine_cnt = 0;
+        for (int k = 0; k < area; k++)
+        {
+            const int idx = (int)pts[k];
+            const int py_i = fastDiv160(idx);
+            const int px_i = idx - py_i * SEG_W;
+            const float dx = (float)px_i - mx;
+            const float dy = (float)py_i - my;
+            const float u = dx * px + dy * py;
+            const float du = fabsf(u - best_u0);
+            if (du > 3.0f)
+                continue;
+            const float v = dx * ax + dy * ay;
+            if (v < best_vs - 2.0f || v > best_ve + 2.0f)
+                continue;
+            if (work1_flags[idx] == 1)
+            {
+                if (du <= 2.5f)
+                {
+                    u_sum += u;
+                    v_sum += v;
+                    mine_cnt++;
+                }
+                work1_flags[idx] = 2;
+            }
+        }
+        if (mine_cnt < 42)
+            break;
+
+        const float u_c = u_sum / (float)mine_cnt;
+        const float v_c = v_sum / (float)mine_cnt;
+        raw_peeled[raw_peel_cnt++] = {
+            ax, ay, px, py,
+            mx + u_c * px + v_c * ax,
+            my + u_c * py + v_c * ay,
+            best_ang, mine_cnt, best_rlen, true
+        };
+    }
+
+    // Hiệu chỉnh hiệu ứng khe bóng tối (crevice-sandwich) giữa 2 vít kim loại đặt áp sát song song:
+    // Nếu vòng bóc đầu ăn trúng khe tối ở giữa 2 thân vít (P, cpx >= 140), để lại 2 dải rìa mỏng đối xứng L & R
+    // (cùng góc <= 15°, mỗi dải cpx < 120 & bề rộng < 2.85 ô, cách P trong [3.2..5.5] ô, tổng khoảng cách <= 10.2 ô),
+    // gom (L, P, R) thành ĐÚNG 2 khung nằm chính giữa tâm 2 thân vít thật tại trung điểm (L, P) và (R, P)!
+    for (int i = 0; i < raw_peel_cnt; i++)
+    {
+        if (!raw_peeled[i].alive || raw_peeled[i].cpx < 140)
+            continue;
+        const PeeledGeom &P = raw_peeled[i];
+        int left_idx = -1, right_idx = -1;
+        float left_abs = 99.0f, right_abs = 99.0f;
+
+        for (int j = i + 1; j < raw_peel_cnt; j++)
+        {
+            if (!raw_peeled[j].alive)
+                continue;
+            const PeeledGeom &Q = raw_peeled[j];
+            if (Q.cpx >= 120 || (float)Q.cpx >= 2.85f * (float)Q.rlen)
+                continue;
+            int d_idx = abs(Q.deg_idx - P.deg_idx);
+            if (d_idx > 9) d_idx = 18 - d_idx;
+            if (d_idx > 1)
+                continue;
+            const float ddx = Q.cx160 - P.cx160;
+            const float ddy = Q.cy160 - P.cy160;
+            const float du = ddx * P.px + ddy * P.py;
+            const float dv = ddx * P.ax + ddy * P.ay;
+            if (fabsf(dv) > 10.0f)
+                continue;
+            if (du >= -5.5f && du <= -3.2f && fabsf(du) < left_abs)
+            {
+                left_abs = fabsf(du);
+                left_idx = j;
+            }
+            else if (du >= 3.2f && du <= 5.5f && du < right_abs)
+            {
+                right_abs = du;
+                right_idx = j;
+            }
+        }
+
+        if (left_idx >= 0 && right_idx >= 0 && (left_abs + right_abs) <= 10.2f)
+        {
+            PeeledGeom &L = raw_peeled[left_idx];
+            PeeledGeom &R = raw_peeled[right_idx];
+            L.cx160 = 0.5f * (L.cx160 + P.cx160);
+            L.cy160 = 0.5f * (L.cy160 + P.cy160);
+            L.ax = P.ax; L.ay = P.ay; L.px = P.px; L.py = P.py; L.deg_idx = P.deg_idx;
+            R.cx160 = 0.5f * (R.cx160 + P.cx160);
+            R.cy160 = 0.5f * (R.cy160 + P.cy160);
+            R.ax = P.ax; R.ay = P.ay; R.px = P.px; R.py = P.py; R.deg_idx = P.deg_idx;
+            raw_peeled[i].alive = false;
+        }
+    }
+
+    int peeled_cnt = 0;
+    for (int i = 0; i < raw_peel_cnt && peeled_cnt < max_out; i++)
+    {
+        if (!raw_peeled[i].alive)
+            continue;
+        const PeeledGeom &p = raw_peeled[i];
+        const float c320_x = p.cx160 * 2.0f + 0.5f;
+        const float c320_y = p.cy160 * 2.0f + 0.5f;
+        const float hw320 = fmaxf(6.0f, fabsf(p.ax) * 18.0f + fabsf(p.px) * 5.0f);
+        const float hh320 = fmaxf(6.0f, fabsf(p.ay) * 18.0f + fabsf(p.py) * 5.0f);
+        const int bw = (int)(hw320 * 2.0f + 0.5f);
+        const int bh = (int)(hh320 * 2.0f + 0.5f);
+
+        int rx = (int)(c320_x - bw * 0.5f + 0.5f);
+        int ry = (int)(c320_y - bh * 0.5f + 0.5f);
+        if (rx < 0) rx = 0;
+        if (ry < 0) ry = 0;
+        if (rx + bw > CAM_W) rx = CAM_W - bw;
+        if (ry + bh > CAM_H) ry = CAM_H - bh;
+
+        out_peeled[peeled_cnt++] = {c320_x, c320_y, rx, ry, bw, bh, 1};
+    }
+
+    return peeled_cnt;
+}
+
 static void refineScrewDetectionsWithVision(const uint8_t *gray160, Detection *dets, int &det_cnt)
 {
     if (!gray160 || !g_seg_work1 || !g_seg_diff160 || !g_seg_integ || !g_seg_bfs_q || det_cnt <= 0)
         return;
 
-    bool any_screw = false;
+    bool any_target = false;
     for (int i = 0; i < det_cnt; i++)
     {
-        if (dets[i].type == 1)
+        if (dets[i].type == 1 || dets[i].type == 2)
         {
-            any_screw = true;
+            any_target = true;
             break;
         }
     }
-    if (!any_screw)
+    if (!any_target)
         return;
 
     // 1. Trừ nền cục bộ 2 lượt (r = 18 trong 160x160 = 36px trong 320x320) -> bất biến với đốm đèn chói & độ sáng bàn
@@ -1686,7 +2128,7 @@ static void refineScrewDetectionsWithVision(const uint8_t *gray160, Detection *d
             if (area < 45)
                 continue;
 
-            // 3. Cổng ngữ nghĩa FOMO: chỉ tinh chỉnh cụm có khớp screw và KHÔNG lẫn nuts
+            // 3. Cổng ngữ nghĩa FOMO: tinh chỉnh riêng cụm thuần ốc vít (screw) và cụm thuần đai ốc đơn (nuts)
             const int cx0 = bx0 * 2 - 10;
             const int cy0 = by0 * 2 - 10;
             const int cx1 = (bx1 + 1) * 2 + 10;
@@ -1705,8 +2147,53 @@ static void refineScrewDetectionsWithVision(const uint8_t *gray160, Detection *d
                         has_nut = true;
                 }
             }
-            if (!has_screw || has_nut)
+            if ((!has_screw && !has_nut) || (has_screw && has_nut))
                 continue;
+
+            // Trường hợp Đai ốc / tán đơn lẻ (has_nut && !has_screw):
+            // 1 con đai ốc hình lục giác có kích thước <= 26x26 trong 160x160 (<= 52x52px trên 320x320) và diện tích < 450.
+            // Gom tuyệt đối mọi khung FOMO bị tách trên lỗ tâm/vành lục giác thành ĐÚNG 1 khung xanh căn giữa.
+            // Nếu 2+ đai ốc đặt chạm sát nhau (> 26px hoặc area >= 450) -> giữ nguyên kết quả FOMO đã lọc.
+            if (has_nut && !has_screw)
+            {
+                const int comp_w160 = bx1 - bx0 + 1;
+                const int comp_h160 = by1 - by0 + 1;
+                if (comp_w160 <= 26 && comp_h160 <= 26 && area < 450)
+                {
+                    for (int d = 0; d < det_cnt; d++)
+                    {
+                        if (dets[d].type == 2 &&
+                            dets[d].rx <= cx1 && (dets[d].rx + dets[d].rw) >= cx0 &&
+                            dets[d].ry <= cy1 && (dets[d].ry + dets[d].rh) >= cy0)
+                        {
+                            det_consumed[d] = true;
+                        }
+                    }
+
+                    if (out_cnt < MAX_DETECTIONS)
+                    {
+                        const float inv_a = 1.0f / (float)area;
+                        const float c320_x = ((float)sum_x * inv_a) * 2.0f + 0.5f;
+                        const float c320_y = ((float)sum_y * inv_a) * 2.0f + 0.5f;
+                        int bw = (int)((float)comp_w160 * 1.6f + 0.5f);
+                        int bh = (int)((float)comp_h160 * 1.6f + 0.5f);
+                        if (bw < 18) bw = 18;
+                        if (bw > 34) bw = 34;
+                        if (bh < 18) bh = 18;
+                        if (bh > 34) bh = 34;
+
+                        int rx = (int)(c320_x - bw * 0.5f + 0.5f);
+                        int ry = (int)(c320_y - bh * 0.5f + 0.5f);
+                        if (rx < 0) rx = 0;
+                        if (ry < 0) ry = 0;
+                        if (rx + bw > CAM_W) rx = CAM_W - bw;
+                        if (ry + bh > CAM_H) ry = CAM_H - bh;
+
+                        out_dets[out_cnt++] = {c320_x, c320_y, rx, ry, bw, bh, 2};
+                    }
+                }
+                continue;
+            }
 
             // 4. Tính PCA 2D cho cụm để phân biệt vít đơn vs cụm nhiều vít chụm nhau
             const float inv_area = 1.0f / (float)area;
@@ -1717,7 +2204,7 @@ static void refineScrewDetectionsWithVision(const uint8_t *gray160, Detection *d
             for (int k = 0; k < area; k++)
             {
                 const int idx = (int)g_seg_bfs_q[k];
-                const int py_i = idx / SEG_W;
+                const int py_i = fastDiv160(idx);
                 const int px_i = idx - py_i * SEG_W;
                 const float dx = (float)px_i - mx;
                 const float dy = (float)py_i - my;
@@ -1735,8 +2222,8 @@ static void refineScrewDetectionsWithVision(const uint8_t *gray160, Detection *d
             const float major_std = sqrtf(fmaxf(0.0f, 0.5f * (tr + disc)));
             const float minor_std = sqrtf(fmaxf(0.0f, 0.5f * (tr - disc)));
 
-            // Trường hợp A: Vít đơn lẻ -> gom tuyệt đối mọi khung FOMO đè lên cụm này thành ĐÚNG 1 khung chuẩn tâm
-            if (area < 300 || (minor_std < 3.3f && major_std < 18.0f))
+            // Trường hợp A: Vít đơn lẻ rõ ràng (mỏng < 2.30 ô hoặc diện tích < 210, không thể chứa 2 vít áp sát)
+            if (area < 210 || (minor_std < 2.30f && major_std < 18.0f))
             {
                 for (int d = 0; d < det_cnt; d++)
                 {
@@ -1772,11 +2259,12 @@ static void refineScrewDetectionsWithVision(const uint8_t *gray160, Detection *d
             }
 
             // Trường hợp B: Hai vít nối đuôi thẳng hàng (mỏng nhưng rất dài) -> giữ nguyên kết quả FOMO tách 2 đầu
-            if (minor_std < 3.3f)
+            if (minor_std < 2.30f)
                 continue;
 
             // Trường hợp C: Cụm nhiều vít đặt chụm/xòe quạt -> quét 12 góc tìm trục thân vít & tách từng vít
             float best_score = -1.0f;
+            float best_cov = 0.0f;
             int best_ang = -1;
             float best_u_min = 0.0f;
             float best_v_std = 0.0f;
@@ -1800,7 +2288,7 @@ static void refineScrewDetectionsWithVision(const uint8_t *gray160, Detection *d
                 for (int k = 0; k < area; k++)
                 {
                     const int idx = (int)g_seg_bfs_q[k];
-                    const int py_i = idx / SEG_W;
+                    const int py_i = fastDiv160(idx);
                     const int px_i = idx - py_i * SEG_W;
                     const float dx = (float)px_i - mx;
                     const float dy = (float)py_i - my;
@@ -1832,7 +2320,7 @@ static void refineScrewDetectionsWithVision(const uint8_t *gray160, Detection *d
                 for (int k = 0; k < area; k++)
                 {
                     const int idx = (int)g_seg_bfs_q[k];
-                    const int py_i = idx / SEG_W;
+                    const int py_i = fastDiv160(idx);
                     const int px_i = idx - py_i * SEG_W;
                     const float dx = (float)px_i - mx;
                     const float dy = (float)py_i - my;
@@ -1863,18 +2351,19 @@ static void refineScrewDetectionsWithVision(const uint8_t *gray160, Detection *d
                     }
                     if (nbins >= 3)
                     {
-                        s_profs[s][0] = 0.75f * s_tmp_prof[0] + 0.25f * s_tmp_prof[1];
+                        // Làm mượt nhẹ [0.15, 0.70, 0.15] giữ nguyên rãnh hẹp giữa 2 thân vít đặt áp sát ngược chiều (~4-5 ô)
+                        s_profs[s][0] = 0.85f * s_tmp_prof[0] + 0.15f * s_tmp_prof[1];
                         for (int bi = 1; bi < nbins - 1; bi++)
                         {
-                            s_profs[s][bi] = 0.25f * s_tmp_prof[bi - 1] + 0.50f * s_tmp_prof[bi] + 0.25f * s_tmp_prof[bi + 1];
+                            s_profs[s][bi] = 0.15f * s_tmp_prof[bi - 1] + 0.70f * s_tmp_prof[bi] + 0.15f * s_tmp_prof[bi + 1];
                         }
-                        s_profs[s][nbins - 1] = 0.25f * s_tmp_prof[nbins - 2] + 0.75f * s_tmp_prof[nbins - 1];
+                        s_profs[s][nbins - 1] = 0.15f * s_tmp_prof[nbins - 2] + 0.85f * s_tmp_prof[nbins - 1];
                     }
                     else
                     {
                         memcpy(s_profs[s], s_tmp_prof, (size_t)nbins * sizeof(float));
                     }
-                    raw_cnt[s] = find1DPeaks(s_profs[s], nbins, raw_p[s], 24, 24.0f, 4.5f, 5.0f);
+                    raw_cnt[s] = find1DPeaks(s_profs[s], nbins, raw_p[s], 24, 24.0f, 3.8f, 5.0f);
                 }
 
                 const float c01 = cosineCorr1D(s_profs[0], s_profs[1], nbins);
@@ -1959,24 +2448,150 @@ static void refineScrewDetectionsWithVision(const uint8_t *gray160, Detection *d
                     }
                 }
 
-                if (chosen_s >= 0 && ang_score > best_score)
+                // Kiểm tra điểm tối thiểu (n >= 3 đòi hỏi >= 38 để loại góc cắt vuông góc nhiễu, n == 2 giữ >= 20 cho 2 vít áp sát),
+                // mật độ vật lý (>= 120 px/vít), độ phủ >= 82% VÀ tính liên tục thân vít dọc trục v trên từng đỉnh
+                const float min_ang_score = (chosen_s >= 0 && conf_cnt[chosen_s] >= 3) ? 38.0f : 20.0f;
+                if (chosen_s >= 0 && ang_score >= min_ang_score && area >= 120 * conf_cnt[chosen_s] && ang_score > best_score)
                 {
-                    best_score = ang_score;
-                    best_ang = ang;
-                    best_u_min = u_min;
-                    best_v_std = v_std;
-                    best_chosen_s = chosen_s;
-                    best_conf_cnt = conf_cnt[chosen_s];
-                    memcpy(best_conf_p, conf_p[chosen_s], (size_t)best_conf_cnt * sizeof(int));
-                    for (int s = 0; s < 3; s++)
+                    const float v_lim = 2.2f * v_std;
+                    int hit_cnt = 0;
+                    for (int k = 0; k < area; k++)
                     {
-                        best_raw_cnt[s] = raw_cnt[s];
-                        memcpy(best_raw_p[s], raw_p[s], (size_t)raw_cnt[s] * sizeof(int));
+                        const int idx = (int)g_seg_bfs_q[k];
+                        const int py_i = fastDiv160(idx);
+                        const int px_i = idx - py_i * SEG_W;
+                        const float dx = (float)px_i - mx;
+                        const float dy = (float)py_i - my;
+                        const float v = dx * ax + dy * ay;
+                        if (fabsf(v) > v_lim)
+                            continue;
+                        const float u = dx * px + dy * py;
+                        for (int ci = 0; ci < conf_cnt[chosen_s]; ci++)
+                        {
+                            if (fabsf(u - (u_min + (float)conf_p[chosen_s][ci])) <= 4.5f)
+                            {
+                                hit_cnt++;
+                                break;
+                            }
+                        }
+                    }
+
+                    const float cov = (float)hit_cnt * inv_area;
+                    if (cov >= 0.82f)
+                    {
+                        // Xác minh mỗi đỉnh song song thực sự là 1 thân vít liên tục dọc trục v (không phải lát cắt ngang qua các vít chéo)
+                        bool all_shafts_ok = true;
+                        int sum_runs = 0;
+                        uint8_t occ_v[SEG_W];
+                        for (int ci = 0; ci < conf_cnt[chosen_s]; ci++)
+                        {
+                            const float u_val = u_min + (float)conf_p[chosen_s][ci];
+                            float vmin_s = 1e9f, vmax_s = -1e9f;
+                            int st_px = 0;
+                            for (int k = 0; k < area; k++)
+                            {
+                                const int idx = (int)g_seg_bfs_q[k];
+                                const int py_i = fastDiv160(idx);
+                                const int px_i = idx - py_i * SEG_W;
+                                const float dx = (float)px_i - mx;
+                                const float dy = (float)py_i - my;
+                                const float u = dx * px + dy * py;
+                                if (fabsf(u - u_val) > 2.3f)
+                                    continue;
+                                const float v = dx * ax + dy * ay;
+                                if (v < vmin_s) vmin_s = v;
+                                if (v > vmax_s) vmax_s = v;
+                                st_px++;
+                            }
+                            if (st_px < 40)
+                            {
+                                all_shafts_ok = false;
+                                break;
+                            }
+                            const int nv = (int)floorf(vmax_s - vmin_s) + 1;
+                            if (nv < 18 || nv > SEG_W)
+                            {
+                                all_shafts_ok = false;
+                                break;
+                            }
+                            memset(occ_v, 0, (size_t)nv);
+                            for (int k = 0; k < area; k++)
+                            {
+                                const int idx = (int)g_seg_bfs_q[k];
+                                const int py_i = fastDiv160(idx);
+                                const int px_i = idx - py_i * SEG_W;
+                                const float dx = (float)px_i - mx;
+                                const float dy = (float)py_i - my;
+                                const float u = dx * px + dy * py;
+                                if (fabsf(u - u_val) > 2.3f)
+                                    continue;
+                                const float v = dx * ax + dy * ay;
+                                int vbi = (int)floorf(v - vmin_s + 0.5f);
+                                if (vbi < 0) vbi = 0;
+                                else if (vbi >= nv) vbi = nv - 1;
+                                occ_v[vbi] = 1;
+                            }
+                            int occ_cnt = 0;
+                            int best_r = 0;
+                            int bi = 0;
+                            while (bi < nv)
+                            {
+                                if (occ_v[bi] == 0)
+                                {
+                                    bi++;
+                                    continue;
+                                }
+                                int rs = bi, re = bi, gap = 0, bj = bi + 1;
+                                occ_cnt++;
+                                while (bj < nv)
+                                {
+                                    if (occ_v[bj])
+                                    {
+                                        occ_cnt++;
+                                        re = bj;
+                                        gap = 0;
+                                    }
+                                    else
+                                    {
+                                        gap++;
+                                        if (gap > 2)
+                                            break;
+                                    }
+                                    bj++;
+                                }
+                                const int rlen = re - rs + 1;
+                                if (rlen > best_r) best_r = rlen;
+                                bi = bj;
+                            }
+                            if (best_r < 18 || best_r * 4 < occ_cnt * 3)
+                            {
+                                all_shafts_ok = false;
+                                break;
+                            }
+                            sum_runs += best_r;
+                        }
+
+                        if (all_shafts_ok && sum_runs >= 24 * conf_cnt[chosen_s])
+                        {
+                            best_score = ang_score;
+                            best_cov = cov;
+                            best_ang = ang;
+                            best_u_min = u_min;
+                            best_v_std = v_std;
+                            best_chosen_s = chosen_s;
+                            best_conf_cnt = conf_cnt[chosen_s];
+                            memcpy(best_conf_p, conf_p[chosen_s], (size_t)best_conf_cnt * sizeof(int));
+                            for (int s = 0; s < 3; s++)
+                            {
+                                best_raw_cnt[s] = raw_cnt[s];
+                                memcpy(best_raw_p[s], raw_p[s], (size_t)raw_cnt[s] * sizeof(int));
+                            }
+                        }
                     }
                 }
             }
 
-            if (best_ang >= 0 && best_conf_cnt >= 2 && best_score >= 22.0f)
+            if (best_ang >= 0 && best_conf_cnt >= 2)
             {
                 for (int d = 0; d < det_cnt; d++)
                 {
@@ -1998,6 +2613,9 @@ static void refineScrewDetectionsWithVision(const uint8_t *gray160, Detection *d
                 const float hh320 = fmaxf(6.0f, fabsf(ay) * 20.0f + fabsf(py) * 5.0f);
                 const int bw = (int)(hw320 * 2.0f + 0.5f);
                 const int bh = (int)(hh320 * 2.0f + 0.5f);
+
+                float par_u[24], par_v[24];
+                int par_cnt = 0;
 
                 for (int k = 0; k < best_conf_cnt && out_cnt < MAX_DETECTIONS; k++)
                 {
@@ -2030,6 +2648,12 @@ static void refineScrewDetectionsWithVision(const uint8_t *gray160, Detection *d
 
                     const float u_val = best_u_min + (u_sum / (float)m_cnt);
                     const float v_val = v_sum / (float)m_cnt;
+                    if (par_cnt < 24)
+                    {
+                        par_u[par_cnt] = u_val;
+                        par_v[par_cnt] = v_val;
+                        par_cnt++;
+                    }
                     const float cx160 = mx + u_val * px + v_val * ax;
                     const float cy160 = my + u_val * py + v_val * ay;
                     const float c320_x = cx160 * 2.0f + 0.5f;
@@ -2043,6 +2667,107 @@ static void refineScrewDetectionsWithVision(const uint8_t *gray160, Detection *d
                     if (ry + bh > CAM_H) ry = CAM_H - bh;
 
                     out_dets[out_cnt++] = {c320_x, c320_y, rx, ry, bw, bh, 1};
+                }
+
+                // Bóc phần dư (residual peel) cho cụm lai (ví dụ 3 vít song song + 1 vít đứng vuông góc chạm rìa):
+                // Chỉ kích hoạt khi độ phủ song song < 92% và còn >= 80 pixel chưa được phủ bởi nhóm song song.
+                if (best_cov < 0.92f && par_cnt > 0 && out_cnt < MAX_DETECTIONS)
+                {
+                    int rem_after = 0;
+                    for (int k = 0; k < area; k++)
+                    {
+                        const int idx = (int)g_seg_bfs_q[k];
+                        const int py_i = fastDiv160(idx);
+                        const int px_i = idx - py_i * SEG_W;
+                        const float dx = (float)px_i - mx;
+                        const float dy = (float)py_i - my;
+                        const float u = dx * px + dy * py;
+                        const float v = dx * ax + dy * ay;
+                        bool covered_par = false;
+                        for (int p = 0; p < par_cnt; p++)
+                        {
+                            if (fabsf(u - par_u[p]) <= 3.8f && fabsf(v - par_v[p]) <= 20.5f)
+                            {
+                                covered_par = true;
+                                break;
+                            }
+                        }
+                        if (covered_par)
+                            g_seg_work1[idx] = 2;
+                        else
+                            rem_after++;
+                    }
+
+                    if (rem_after >= 80)
+                    {
+                        Detection res_peeled[6];
+                        const int max_res = (MAX_DETECTIONS - out_cnt < 6) ? (MAX_DETECTIONS - out_cnt) : 6;
+                        const int res_cnt = peelNonParallelScrews(g_seg_bfs_q, area, mx, my,
+                                                                  g_seg_diff160, g_seg_work1,
+                                                                  s_profs[0], s_profs[1], s_profs[2],
+                                                                  res_peeled, max_res, 3200.0f, 62);
+                        for (int k = 0; k < res_cnt && out_cnt < MAX_DETECTIONS; k++)
+                        {
+                            out_dets[out_cnt++] = res_peeled[k];
+                        }
+                    }
+                }
+            }
+            else
+            {
+                // Cụm nhiều vít không song song / cụm lai (hình sao/nan quạt/chữ X, V, T, L/3 chéo + 1 đứng) -> bóc tách 18 góc
+                Detection peeled[12];
+                const int max_peel = (MAX_DETECTIONS - out_cnt < 12) ? (MAX_DETECTIONS - out_cnt) : 12;
+                const int peeled_cnt = (area >= 320 && minor_std >= 2.50f && max_peel >= 2)
+                    ? peelNonParallelScrews(g_seg_bfs_q, area, mx, my, g_seg_diff160, g_seg_work1,
+                                            s_profs[0], s_profs[1], s_profs[2], peeled, max_peel, 2800.0f, 58)
+                    : 0;
+                if (peeled_cnt >= 2)
+                {
+                    for (int d = 0; d < det_cnt; d++)
+                    {
+                        if (dets[d].type == 1 &&
+                            dets[d].rx <= cx1 && (dets[d].rx + dets[d].rw) >= cx0 &&
+                            dets[d].ry <= cy1 && (dets[d].ry + dets[d].rh) >= cy0)
+                        {
+                            det_consumed[d] = true;
+                        }
+                    }
+                    for (int k = 0; k < peeled_cnt && out_cnt < MAX_DETECTIONS; k++)
+                    {
+                        out_dets[out_cnt++] = peeled[k];
+                    }
+                }
+                else if (area < 340 && minor_std < 3.3f && major_std < 18.0f)
+                {
+                    // Xác nhận lại là 1 vít đơn hơi dày bóng đổ (không tách được thành 2) -> gom sạch thành đúng 1 khung
+                    for (int d = 0; d < det_cnt; d++)
+                    {
+                        if (dets[d].type == 1 &&
+                            dets[d].rx <= cx1 && (dets[d].rx + dets[d].rw) >= cx0 &&
+                            dets[d].ry <= cy1 && (dets[d].ry + dets[d].rh) >= cy0)
+                        {
+                            det_consumed[d] = true;
+                        }
+                    }
+                    if (out_cnt < MAX_DETECTIONS)
+                    {
+                        int bw = (int)(sqrtf(sxx) * 4.4f + 0.5f);
+                        int bh = (int)(sqrtf(syy) * 4.4f + 0.5f);
+                        if (bw < 14) bw = 14;
+                        if (bw > 38) bw = 38;
+                        if (bh < 14) bh = 14;
+                        if (bh > 38) bh = 38;
+                        const float c320_x = mx * 2.0f + 0.5f;
+                        const float c320_y = my * 2.0f + 0.5f;
+                        int rx = (int)(c320_x - bw * 0.5f + 0.5f);
+                        int ry = (int)(c320_y - bh * 0.5f + 0.5f);
+                        if (rx < 0) rx = 0;
+                        if (ry < 0) ry = 0;
+                        if (rx + bw > CAM_W) rx = CAM_W - bw;
+                        if (ry + bh > CAM_H) ry = CAM_H - bh;
+                        out_dets[out_cnt++] = {c320_x, c320_y, rx, ry, bw, bh, 1};
+                    }
                 }
             }
         }
@@ -2120,6 +2845,9 @@ void ai_worker_task(void *pvParameters)
                 }
                 mergeSplitDetections(temp_dets, det_cnt);
                 refineScrewDetectionsWithVision(g_ai_gray160, temp_dets, det_cnt);
+                // Hậu gộp riêng cho đai ốc (type == 2) nếu đốm đèn chói cắt 1 đai ốc thành 2 cung trên/dưới,
+                // tuyệt đối không gộp lại các vít đặt chụm sát vừa được tách chính xác ở bước thị giác.
+                mergeSplitDetections(temp_dets, det_cnt, 2);
 #endif
 
                 if (xSemaphoreTake(xAiMutex, pdMS_TO_TICKS(10)) == pdTRUE)

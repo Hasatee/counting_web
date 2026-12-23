@@ -414,15 +414,46 @@ def require_auth(func):
     return wrapper
 
 # Tạo ảnh placeholder mặc định (320x320) khi camera chưa kết nối
-def create_placeholder_jpeg(message="Đang chờ kết nối từ ESP32-S3..."):
+def _load_placeholder_font(size=13):
+    from PIL import ImageFont
+    for candidate in (
+        r"C:\Windows\Fonts\segoeui.ttf",
+        r"C:\Windows\Fonts\arial.ttf",
+        r"C:\Windows\Fonts\tahoma.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+    ):
+        try:
+            if os.path.exists(candidate):
+                return ImageFont.truetype(candidate, size=size)
+        except Exception:
+            pass
+    return None
+
+def create_placeholder_jpeg(message=None):
+    if message is None:
+        message = (
+            "Đang chờ kết nối từ ESP32-S3..."
+            if is_tcp_on_lan
+            else "TCP 5001 chỉ mở 127.0.0.1! Chạy run_server.bat"
+        )
     try:
         from PIL import Image, ImageDraw
         img = Image.new('RGB', (320, 320), color=(15, 23, 42))
         d = ImageDraw.Draw(img)
-        d.rounded_rectangle([(10, 10), (310, 310)], radius=14, outline=(245, 158, 11), width=3)
-        d.text((68, 115), "AI CAMERA STREAM (320x320)", fill=(245, 158, 11))
-        d.text((48, 152), message, fill=(148, 163, 184))
-        d.text((65, 188), "TCP: 5001 | UDP Auto: 5002", fill=(100, 116, 139))
+        border_col = (245, 158, 11) if is_tcp_on_lan else (239, 68, 68)
+        d.rounded_rectangle([(10, 10), (310, 310)], radius=14, outline=border_col, width=3)
+        font_title = _load_placeholder_font(14)
+        font_body = _load_placeholder_font(12)
+        if font_title and font_body:
+            d.text((160, 118), "AI CAMERA STREAM (320x320)", fill=border_col, font=font_title, anchor="mm")
+            d.text((160, 156), message, fill=(226, 232, 240) if is_tcp_on_lan else (252, 165, 165), font=font_body, anchor="mm")
+            sub = f"TCP: {TCP_BIND_HOST}:5001 | UDP Auto: 5002"
+            d.text((160, 192), sub, fill=(148, 163, 184), font=font_body, anchor="mm")
+        else:
+            ascii_msg = "Waiting for ESP32-S3..." if is_tcp_on_lan else "TCP 127.0.0.1 ONLY - Run run_server.bat"
+            d.text((68, 115), "AI CAMERA STREAM (320x320)", fill=border_col)
+            d.text((40, 152), ascii_msg, fill=(148, 163, 184))
+            d.text((55, 188), f"TCP: {TCP_BIND_HOST}:5001 | UDP: 5002", fill=(100, 116, 139))
         buf = io.BytesIO()
         img.save(buf, format='JPEG', quality=85)
         return buf.getvalue()
@@ -1242,10 +1273,16 @@ INDEX_HTML = """
                         }
                     } else {
                         connBadge.className = 'conn-bar conn-offline';
-                        connBadge.innerText = '🟡 Đang dò tìm & kết nối camera ESP32-S3...';
+                        if (d.tcp_lan_ready === false) {
+                            connBadge.innerText = '⚠️ TCP 5001 chỉ mở 127.0.0.1 — Hãy chạy run_server.bat hoặc nạp lại code!';
+                        } else {
+                            connBadge.innerText = '🟡 Đang dò tìm & kết nối camera ESP32-S3...';
+                        }
                         imgBox.className = 'img-box';
                         isConnected = false;
-                        clientInfo.innerText = 'Camera IP: Đang kết nối...';
+                        clientInfo.innerText = (d.tcp_lan_ready === false)
+                            ? 'Cảnh báo: Server đang chạy nội bộ (127.0.0.1:5001), ESP32-S3 trên Wi-Fi không thể kết nối!'
+                            : 'Camera IP: Đang kết nối...';
                     }
 
                     if (typeof d.epoch === 'number' && d.epoch >= activeEpoch) {
@@ -1948,6 +1985,8 @@ def status():
             "epoch": server_epoch,
             "connected": esp32_connected,
             "client_ip": esp32_client_ip,
+            "tcp_bind_host": TCP_BIND_HOST,
+            "tcp_lan_ready": bool(tcp_server_ready and is_tcp_on_lan),
             "frame_age_ms": age_ms,
             "ai_time_ms": current_data.get("ai_time_ms", 0),
             "latest_event_id": event_id_counter,
@@ -1966,6 +2005,8 @@ def health():
             "protocol": PROTOCOL_NAME,
             "server_mtime": SERVER_SCRIPT_MTIME,
             "tcp_ready": tcp_server_ready,
+            "tcp_bind_host": TCP_BIND_HOST,
+            "tcp_lan_ready": bool(tcp_server_ready and is_tcp_on_lan),
             "tcp_port": 5001 if tcp_server_ready else None,
             "tcp_error": tcp_bind_error if not tcp_server_ready else None,
             "frame_received": latest_frame is not None,
@@ -2114,7 +2155,11 @@ if __name__ == '__main__':
         udp_thread = threading.Thread(target=udp_discovery_worker, daemon=True)
         udp_thread.start()
     else:
-        print("[UDP Discovery] Tắt broadcast LAN vì TCP đang chạy nội bộ (127.0.0.1).", flush=True)
+        print("=" * 72, flush=True)
+        print("[CẢNH BÁO] TCP 5001 đang chỉ lắng nghe nội bộ (127.0.0.1) & tắt UDP Discovery!", flush=True)
+        print("           ESP32-S3 qua Wi-Fi/Hotspot sẽ KHÔNG THỂ kết nối tới server này.", flush=True)
+        print("           Hãy chạy run_server.bat (hoặc đặt TCP_BIND_HOST=0.0.0.0 & ALLOW_INSECURE_DEFAULT_PSK=1).", flush=True)
+        print("=" * 72, flush=True)
 
     # 2. Khởi chạy luồng TCP Stream chuyên dụng (Port 5001)
     tcp_thread = threading.Thread(target=tcp_stream_worker, daemon=True)

@@ -43,6 +43,8 @@ def is_project_server_running():
                 status.get("protocol") == REQUIRED_PROTOCOL and
                 status.get("server_mtime") == expected_mtime and
                 status.get("tcp_ready") is True and
+                status.get("tcp_lan_ready") is True and
+                status.get("tcp_bind_host") not in (None, "", "127.0.0.1", "localhost") and
                 status.get("tcp_port") == TCP_PORT and
                 port_is_open(TCP_PORT))
     except Exception:
@@ -148,11 +150,15 @@ def after_upload(source, target, env):
         open_dashboard()
         return
 
-    # Nếu port bị chiếm bởi tiến trình cũ/lỗi, giải phóng port
+    # Nếu port bị chiếm bởi tiến trình cũ/lỗi hoặc server chỉ nghe nội bộ 127.0.0.1, giải phóng port và khởi động lại
     if web_ready or tcp_ready:
-        print("[Post-Upload] Phat hien tien trinh cu dang chiem port 5000/5001, dang khoi dong lai...")
+        print("[Post-Upload] Phat hien server cu hoac chi nghe 127.0.0.1 tren port 5000/5001, dang khoi dong lai che do LAN (0.0.0.0)...")
         kill_processes_on_ports([WEB_PORT, TCP_PORT])
-        time.sleep(0.5)
+        close_deadline = time.monotonic() + 3.0
+        while time.monotonic() < close_deadline:
+            if not port_is_open(WEB_PORT) and not port_is_open(TCP_PORT):
+                break
+            time.sleep(0.2)
 
     LOG_FILE.parent.mkdir(parents=True, exist_ok=True)
     flags = 0
@@ -168,7 +174,8 @@ def after_upload(source, target, env):
     print(f"[Post-Upload] Khoi dong Server: {python_bin} {SERVER_FILE.name}")
 
     server_env = os.environ.copy()
-    server_env.setdefault("TCP_BIND_HOST", "0.0.0.0")
+    if server_env.get("TCP_BIND_HOST", "").strip() in ("", "127.0.0.1", "localhost"):
+        server_env["TCP_BIND_HOST"] = "0.0.0.0"
     server_env.setdefault("ALLOW_INSECURE_DEFAULT_PSK", "1")
 
     try:
